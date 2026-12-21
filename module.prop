@@ -1,0 +1,6 @@
+id=process_sentinel
+name=进程哨兵
+version=v1.1.0
+versionCode=11000
+author=Fu＆DSH
+description=功耗优先的进程清理看门狗：逐条规则标定主/子进程，息屏深睡、30 分钟短脉冲，带热重载与 Miuix WebUI。
