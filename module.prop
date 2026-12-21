@@ -1,0 +1,6 @@
+id=process_sentinel
+name=进程哨兵
+version=v1.0.0
+versionCode=10000
+author=Process Sentinel
+description=省电优先的进程清理：轮询看门狗、息屏每 30 分钟唤醒 5 秒、热重载、Miuix 风格 WebUI。

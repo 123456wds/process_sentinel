@@ -1,0 +1,598 @@
+#!/system/bin/sh
+# Process Sentinel control CLI. All WebUI actions go through this file.
+
+_self=${0##*/}
+_dir=${0%/*}
+[ "$_dir" = "$0" ] && _dir=.
+[ "$_dir" = "bin" ] && _dir=.
+MODDIR=${_dir%/bin}
+. "$MODDIR/bin/lib.sh"
+
+fail() {
+	printf 'error=%s\n' "$1" >&2
+	exit "${2:-2}"
+}
+
+need_fg() {
+	[ "$#" -ge 2 ] || fail "argument-count"
+}
+
+cmd_status() {
+	pc_load_config
+	pc_load_state
+	pc_load_rule_lists
+	pc_load_app_lists
+	_now=$(date +%s)
+	_today=$(date +%Y-%m-%d)
+	if [ "$S_TODAY" != "$_today" ]; then
+		_tk=0
+		_tf=0
+		_tp=0
+	else
+		_tk=$S_TODAY_KILLS
+		_tf=$S_TODAY_FREED_KB
+		_tp=$S_TODAY_PASSES
+	fi
+	_pid=$(pc_pid_from_file "$PC_PID")
+	_running=0
+	_rss=0
+	_cpu=0
+	_runtime=0
+	_watcher=0
+	if [ -n "$_pid" ] && pc_pid_is_watchdog "$_pid"; then
+		_running=1
+		pc_proc_rss_kb "$_pid"
+		_rss=$PI_RSS_KB
+		pc_proc_cpu_ticks "$_pid"
+		_cpu=$PI_CPU_TICKS
+		if [ "$S_STARTED" -gt 0 ] && [ "$_now" -ge "$S_STARTED" ]; then
+			_runtime=$(( _now - S_STARTED ))
+		fi
+	else
+		_pid=""
+	fi
+	_wpid=$(pc_pid_from_file "$PC_WATCHER_PID")
+	if [ -n "$_wpid" ] && pc_pid_is_watcher "$_wpid"; then
+		_watcher=1
+	fi
+	_screen=$(pc_screen_text)
+	_interval=$(pc_mode_interval)
+
+	# Last hot reload lives in its own file so a watchdog startup can never
+	# race it away.
+	_rl_at=0
+	_rl_old=""
+	_rl_new=""
+	_rl_res=0
+	if [ -r "$PC_RELOAD_INFO" ]; then
+		while IFS='=' read -r _rk _rv || [ -n "$_rk" ]; do
+			case "$_rk" in
+				OLD) _rl_old=$_rv ;;
+				NEW) _rl_new=$_rv ;;
+				AT) pc_is_uint "$_rv" && _rl_at=$_rv ;;
+				RESIDUE) pc_is_uint "$_rv" && _rl_res=$_rv ;;
+			esac
+		done < "$PC_RELOAD_INFO"
+	fi
+
+	printf 'version=%s\n' "$PC_VERSION"
+	printf 'enabled=%s\n' "$ENABLED"
+	printf 'mode=%s\n' "$MODE"
+	printf 'poll_interval=%s\n' "$_interval"
+	printf 'off_interval=%s\n' "$PC_OFF_INTERVAL"
+	printf 'pulse_seconds=%s\n' "$PC_PULSE_SECONDS"
+	printf 'running=%s\n' "$_running"
+	printf 'pid=%s\n' "$_pid"
+	printf 'watcher=%s\n' "$_watcher"
+	printf 'screen=%s\n' "$_screen"
+	printf 'phase=%s\n' "$S_PHASE"
+	printf 'runtime_sec=%s\n' "$_runtime"
+	printf 'started_at=%s\n' "$S_STARTED"
+	printf 'today=%s\n' "$_today"
+	printf 'today_kills=%s\n' "$_tk"
+	printf 'today_freed_kb=%s\n' "$_tf"
+	printf 'today_passes=%s\n' "$_tp"
+	printf 'total_kills=%s\n' "$S_TOTAL_KILLS"
+	printf 'rules_total=%s\n' "$RL_TOTAL"
+	printf 'rules_active=%s\n' "$RL_ACTIVE"
+	printf 'apps_selected=%s\n' "$AL_SELECTED"
+	printf 'app_main=%s\n' "$CLEAN_MAIN"
+	printf 'app_child=%s\n' "$CLEAN_CHILD"
+	printf 'last_poll=%s\n' "$S_LAST_POLL"
+	printf 'last_clean=%s\n' "$S_LAST_CLEAN"
+	printf 'last_source=%s\n' "$S_LAST_SOURCE"
+	printf 'daemon_rss_kb=%s\n' "$_rss"
+	printf 'daemon_cpu_ticks=%s\n' "$_cpu"
+	printf 'last_reload_at=%s\n' "$_rl_at"
+	printf 'last_reload_old=%s\n' "$_rl_old"
+	printf 'last_reload_new=%s\n' "$_rl_new"
+	printf 'last_reload_residue=%s\n' "$_rl_res"
+	printf 'now=%s\n' "$_now"
+}
+
+cmd_processes() {
+	for _path in "$PC_PROC_ROOT"/[0-9]*; do
+		[ -d "$_path" ] || continue
+		_pid=${_path##*/}
+		pc_proc_info "$_pid" || continue
+		printf '%s\t%s\t%s\t%s\t%s\n' "$PI_PID" "$PI_UID" "$PI_IS_MAIN" "$PI_NAME" "$PI_PROTECTED"
+	done
+}
+
+cmd_apps() {
+	_all=""
+	_user=""
+	if command -v pm >/dev/null 2>&1; then
+		for _line in $(pm list packages 2>/dev/null); do
+			_pkg=${_line#package:}
+			pc_valid_pkg "$_pkg" && _all="$_all $_pkg"
+		done
+		for _line in $(pm list packages -3 2>/dev/null); do
+			_pkg=${_line#package:}
+			pc_valid_pkg "$_pkg" && _user="$_user $_pkg"
+		done
+	fi
+	for _pkg in $_all; do
+		case " $_user " in
+			*" $_pkg "*) _type=user ;;
+			*) _type=system ;;
+		esac
+		_lock=0
+		pc_pid_is_protected_pkg "$_pkg" && _lock=1
+		printf 'installed\t%s\t%s\t%s\n' "$_pkg" "$_type" "$_lock"
+	done
+	if [ -r "$PC_APPS" ]; then
+		while IFS='	' read -r _pkg _m _c || [ -n "$_pkg" ]; do
+			[ -n "$_pkg" ] || continue
+			case "$_pkg" in \#*) continue ;; esac
+			printf 'selected\t%s\t%s\t%s\n' "$_pkg" "$_m" "$_c"
+		done < "$PC_APPS"
+	fi
+}
+
+cmd_rules() {
+	[ -r "$PC_RULES" ] || return 0
+	while IFS='	' read -r _id _en _mode _name || [ -n "$_id" ]; do
+		[ -n "$_id" ] || continue
+		case "$_id" in \#*) continue ;; esac
+		printf '%s\t%s\t%s\t%s\n' "$_id" "$_en" "$_mode" "$_name"
+	done < "$PC_RULES"
+}
+
+rule_name_is_protected() {
+	_rn_base=${1%%:*}
+	pc_pid_is_protected_pkg "$_rn_base" && return 0
+	case "$1" in
+		init|kthreadd|zygote|zygote64|system_server|servicemanager|hwservicemanager|\
+		surfaceflinger|audioserver|cameraserver|mediaserver|netd|vold|installd|\
+		keystore|keystore2|lmkd|logd|adbd|statsd|traced|traced_probes|tombstoned|\
+		credstore|dumpstate|watchdogd|ueventd)
+			return 0
+			;;
+	esac
+	return 1
+}
+
+cmd_rule_add() {
+	need_fg "$@"
+	_mode=$1
+	_name=$2
+	case "$_mode" in exact|fuzzy) ;; *) fail "invalid-mode" ;; esac
+	if ! pc_valid_rule_name "$_name" "$_mode"; then
+		[ "$_mode" = "fuzzy" ] && [ "${#_name}" -lt 4 ] && fail "fuzzy-too-short"
+		fail "invalid-name"
+	fi
+	rule_name_is_protected "$_name" && fail "protected-name"
+	pc_lock_acquire || fail "busy"
+	_dup=0
+	if [ -r "$PC_RULES" ]; then
+		while IFS='	' read -r _id _en _rm _rn || [ -n "$_id" ]; do
+			[ -n "$_id" ] || continue
+			case "$_id" in \#*) continue ;; esac
+			if [ "$_rn" = "$_name" ]; then
+				_dup=1
+				break
+			fi
+		done < "$PC_RULES"
+	fi
+	if [ "$_dup" = "1" ]; then
+		pc_lock_release
+		fail "duplicate"
+	fi
+	_id="r$(date +%s)$$"
+	printf '%s\t1\t%s\t%s\n' "$_id" "$_mode" "$_name" >> "$PC_RULES"
+	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "RULE ADD id=$_id mode=$_mode name=$_name"
+	pc_lock_release
+	printf 'ok=1\nid=%s\n' "$_id"
+}
+
+cmd_rule_update() {
+	# rule-toggle <id> <0|1> ; rule-delete <id>
+	need_fg "$@"
+	_action=$1
+	_id=$2
+	_en=${3:-}
+	if [ "$_action" = "toggle" ]; then
+		pc_is_flag "$_en" || fail "invalid-enabled"
+	fi
+	pc_lock_acquire || fail "busy"
+	_tmp="${PC_RULES}.tmp.$$"
+	_found=0
+	: > "$_tmp"
+	if [ -r "$PC_RULES" ]; then
+		while IFS='	' read -r _rid _ren _rmode _rname || [ -n "$_rid" ]; do
+			[ -n "$_rid" ] || continue
+			case "$_rid" in \#*) continue ;; esac
+			if [ "$_rid" = "$_id" ]; then
+				_found=1
+				if [ "$_action" = "toggle" ]; then
+					printf '%s\t%s\t%s\t%s\n' "$_rid" "$_en" "$_rmode" "$_rname" >> "$_tmp"
+				fi
+			else
+				printf '%s\t%s\t%s\t%s\n' "$_rid" "$_ren" "$_rmode" "$_rname" >> "$_tmp"
+			fi
+		done < "$PC_RULES"
+	fi
+	if [ "$_found" != "1" ]; then
+		rm -f "$_tmp"
+		pc_lock_release
+		fail "not-found"
+	fi
+	chmod 0600 "$_tmp" 2>/dev/null
+	mv -f "$_tmp" "$PC_RULES"
+	if [ "$_action" = "toggle" ]; then
+		pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "RULE TOGGLE id=$_id enabled=$_en"
+	else
+		pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "RULE DELETE id=$_id"
+	fi
+	pc_lock_release
+	printf 'ok=1\n'
+}
+
+cmd_rules_reset() {
+	pc_lock_acquire || fail "busy"
+	if pc_write_backup reset; then
+		_bk=$WB_PATH
+	else
+		_bk=""
+	fi
+	cp "$MODDIR/defaults/rules.tsv" "$PC_RULES" 2>/dev/null || {
+		pc_lock_release
+		fail "reset-failed"
+	}
+	chmod 0600 "$PC_RULES" 2>/dev/null
+	pc_load_rule_lists
+	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "RULES RESET total=$RL_TOTAL active=$RL_ACTIVE"
+	pc_lock_release
+	printf 'ok=1\ntotal=%s\nactive=%s\nbackup=%s\n' "$RL_TOTAL" "$RL_ACTIVE" "$_bk"
+}
+
+cmd_app_set() {
+	need_fg "$@"
+	_pkg=$1
+	_en=$2
+	_main=${3:-1}
+	_child=${4:-1}
+	pc_valid_pkg "$_pkg" || fail "invalid-package"
+	pc_is_flag "$_en" || fail "invalid-enabled"
+	pc_is_flag "$_main" || fail "invalid-main"
+	pc_is_flag "$_child" || fail "invalid-child"
+	if [ "$_en" = "1" ]; then
+		[ "$_main" = "1" ] || [ "$_child" = "1" ] || fail "min-one"
+		pc_pid_is_protected_pkg "$_pkg" && fail "protected-app"
+	fi
+	pc_lock_acquire || fail "busy"
+	_tmp="${PC_APPS}.tmp.$$"
+	_found=0
+	: > "$_tmp"
+	if [ -r "$PC_APPS" ]; then
+		while IFS='	' read -r _ap _am _ac || [ -n "$_ap" ]; do
+			[ -n "$_ap" ] || continue
+			case "$_ap" in \#*) continue ;; esac
+			if [ "$_ap" = "$_pkg" ]; then
+				_found=1
+				if [ "$_en" = "1" ]; then
+					printf '%s\t%s\t%s\n' "$_ap" "$_main" "$_child" >> "$_tmp"
+				fi
+			else
+				printf '%s\t%s\t%s\n' "$_ap" "$_am" "$_ac" >> "$_tmp"
+			fi
+		done < "$PC_APPS"
+	fi
+	if [ "$_en" = "1" ] && [ "$_found" != "1" ]; then
+		printf '%s\t%s\t%s\n' "$_pkg" "$_main" "$_child" >> "$_tmp"
+	fi
+	chmod 0600 "$_tmp" 2>/dev/null
+	mv -f "$_tmp" "$PC_APPS"
+	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "APP SET package=$_pkg enabled=$_en main=$_main child=$_child"
+	pc_lock_release
+	printf 'ok=1\n'
+}
+
+write_reload_info() {
+	_ri_old=$1
+	_ri_new=$2
+	_ri_at=$3
+	_ri_res=$4
+	{
+		printf 'OLD=%s\n' "$_ri_old"
+		printf 'NEW=%s\n' "$_ri_new"
+		printf 'AT=%s\n' "$_ri_at"
+		printf 'RESIDUE=%s\n' "$_ri_res"
+	} | pc_atomic_write "$PC_RELOAD_INFO"
+}
+
+cmd_set() {
+	need_fg "$@"
+	_key=$1
+	_val=$2
+	case "$_key" in
+		enabled)
+			pc_is_flag "$_val" || fail "invalid-enabled"
+			pc_lock_acquire || fail "busy"
+			pc_load_config
+			ENABLED=$_val
+			pc_save_config || { pc_lock_release; fail "write-failed"; }
+			pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "MASTER enabled=$_val"
+			if [ "$_val" = "0" ]; then
+				pc_stop_runtime
+				pc_load_state
+				S_PHASE=idle
+				S_SCREEN=unknown
+				pc_save_state
+				pc_lock_release
+				printf 'ok=1\nenabled=0\nrunning=0\npid=\n'
+			else
+				pc_lock_release
+				if ! pc_start_runtime; then
+					fail "start-failed"
+				fi
+				_new=$(pc_pid_from_file "$PC_PID")
+				printf 'ok=1\nenabled=1\nrunning=1\npid=%s\n' "$_new"
+			fi
+			;;
+		mode)
+			pc_valid_mode "$_val" || fail "invalid-mode"
+			pc_lock_acquire || fail "busy"
+			pc_load_config
+			MODE=$_val
+			pc_save_config || { pc_lock_release; fail "write-failed"; }
+			pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "MODE mode=$_val interval=$(pc_mode_interval)"
+			pc_lock_release
+			printf 'ok=1\nmode=%s\npoll_interval=%s\n' "$MODE" "$(pc_mode_interval)"
+			;;
+		clean-main|clean-child)
+			pc_is_flag "$_val" || fail "invalid-enabled"
+			pc_lock_acquire || fail "busy"
+			pc_load_config
+			if [ "$_key" = "clean-main" ]; then
+				[ "$_val" = "1" ] || [ "$CLEAN_CHILD" = "1" ] || { pc_lock_release; fail "min-one"; }
+				CLEAN_MAIN=$_val
+			else
+				[ "$_val" = "1" ] || [ "$CLEAN_MAIN" = "1" ] || { pc_lock_release; fail "min-one"; }
+				CLEAN_CHILD=$_val
+			fi
+			pc_save_config || { pc_lock_release; fail "write-failed"; }
+			pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "$_key value=$_val"
+			pc_lock_release
+			printf 'ok=1\n%s=%s\n' "$_key" "$_val"
+			;;
+		*)
+			fail "invalid-key"
+			;;
+	esac
+}
+
+cmd_start() {
+	if pc_start_runtime; then
+		printf 'ok=1\npid=%s\n' "$(pc_pid_from_file "$PC_PID")"
+	else
+		pc_load_config
+		[ "$ENABLED" = "0" ] && fail "disabled"
+		fail "start-failed"
+	fi
+}
+
+cmd_stop() {
+	pc_lock_acquire || fail "busy"
+	_old=$(pc_pid_from_file "$PC_PID")
+	pc_stop_runtime
+	pc_load_state
+	S_PHASE=idle
+	S_SCREEN=unknown
+	pc_save_state
+	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "watcher" "STOP pid=$_old residue=$SR_RESIDUE"
+	pc_lock_release
+	printf 'ok=1\nold_pid=%s\nresidue=%s\n' "$_old" "$SR_RESIDUE"
+}
+
+cmd_reload() {
+	pc_load_config
+	_enabled=$ENABLED
+	pc_lock_acquire || fail "busy"
+	_old=$(pc_pid_from_file "$PC_PID")
+	pc_stop_runtime
+	_res=$SR_RESIDUE
+	pc_det=$(date '+%Y-%m-%d %H:%M:%S')
+	_at=$(date +%s)
+	pc_lock_release
+	_new=""
+	if [ "$_enabled" = "1" ]; then
+		if ! pc_start_runtime; then
+			fail "reload-start-failed"
+		fi
+		_new=$(pc_pid_from_file "$PC_PID")
+		if [ -z "$_new" ]; then
+			fail "reload-no-pid"
+		fi
+		if [ -n "$_old" ] && [ "$_old" = "$_new" ]; then
+			fail "pid-not-changed"
+		fi
+	fi
+	write_reload_info "$_old" "$_new" "$_at" "$_res"
+	pc_log_detail "$pc_det" "watcher" "HOT RELOAD old=$_old new=$_new residue=$_res enabled=$_enabled"
+	pc_log_simple "$pc_det" "watcher" "热重载：$_old → ${_new:-已停用} · 清理残留 $_res"
+	printf 'ok=1\nold_pid=%s\nnew_pid=%s\nresidue=%s\nenabled=%s\n' \
+		"$_old" "$_new" "$_res" "$_enabled"
+}
+
+cmd_clean_pass() {
+	_source=$1
+	_mode=$2
+	_target=${3:-}
+	_main=${4:-1}
+	_child=${5:-1}
+	pc_lock_acquire || fail "busy"
+	pc_load_config
+	pc_load_state
+	pc_roll_day
+	pc_clean_pass "$_source" "$_mode" "$_target" "$_main" "$_child" 0
+	pc_save_state
+	pc_lock_release
+	printf 'ok=1\nkilled=%s\nfreed_kb=%s\nscanned=%s\nduration=%s\n' \
+		"$PL_KILLED" "$PL_FREED_KB" "$PL_SCANNED" "$PL_DURATION"
+}
+
+cmd_clean_pid() {
+	[ "$#" -ge 1 ] || fail "argument-count"
+	_pid=$1
+	_uid=${2:-}
+	pc_is_uint "$_pid" || fail "invalid-pid"
+	[ -z "$_uid" ] || pc_is_uint "$_uid" || fail "invalid-uid"
+	pc_lock_acquire || fail "busy"
+	pc_load_config
+	pc_load_state
+	pc_roll_day
+	pc_clean_pid "$_pid" "$_uid"
+	_rc=$?
+	if [ "$_rc" = "0" ]; then
+		pc_save_state
+	fi
+	pc_lock_release
+	if [ "$_rc" != "0" ]; then
+		fail "$PL_ERROR" 3
+	fi
+	printf 'ok=1\nkilled=1\nfreed_kb=%s\n' "$PL_FREED_KB"
+}
+
+cmd_backup() {
+	pc_lock_acquire || fail "busy"
+	pc_write_backup manual || { pc_lock_release; fail "backup-failed"; }
+	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "BACKUP path=$WB_PATH sdcard=${WB_SDCARD:-none}"
+	pc_lock_release
+	printf 'ok=1\npath=%s\nsdcard=%s\n' "$WB_PATH" "$WB_SDCARD"
+}
+
+cmd_doctor() {
+	pc_load_config
+	pc_load_state
+	pc_discover_backlight
+	_android=$(getprop ro.build.version.release 2>/dev/null)
+	_sdk=$(getprop ro.build.version.sdk 2>/dev/null)
+	_abi=$(getprop ro.product.cpu.abi 2>/dev/null)
+	_manager=unknown
+	if [ -d /data/adb/ksu ] || command -v ksud >/dev/null 2>&1; then
+		_manager=KernelSU
+	elif [ -d /data/adb/ap ]; then
+		_manager=APatch
+	elif [ -d /data/adb/magisk ] || command -v magisk >/dev/null 2>&1; then
+		_manager=Magisk
+	fi
+	_inotify=0
+	command -v inotifyd >/dev/null 2>&1 && _inotify=1
+	_backlight_ok=0
+	[ -n "$PC_BACKLIGHT" ] && [ -r "$PC_BACKLIGHT" ] && _backlight_ok=1
+	_source=none
+	_prop=$(getprop debug.tracing.screen_state 2>/dev/null)
+	case "$_prop" in 0|1|2|3) _source=property ;; esac
+	if [ "$_source" = "none" ] && [ "$_backlight_ok" = "1" ]; then _source=backlight; fi
+	if [ "$_source" = "none" ] && command -v dumpsys >/dev/null 2>&1; then _source=dumpsys; fi
+	_writable=0
+	_t="$PC_BACKUP_DIR/.write-test.$$"
+	if printf 'ok\n' > "$_t" 2>/dev/null; then
+		rm -f "$_t" 2>/dev/null
+		_writable=1
+	fi
+	_pid=$(pc_pid_from_file "$PC_PID")
+	_running=0
+	[ -n "$_pid" ] && pc_pid_is_watchdog "$_pid" && _running=1
+	_watcher_pid=$(pc_pid_from_file "$PC_WATCHER_PID")
+	_watcher=0
+	[ -n "$_watcher_pid" ] && pc_pid_is_watcher "$_watcher_pid" && _watcher=1
+	_last_err=""
+	[ -r "$PC_DAEMON_LOG" ] && _last_err=$(tail -n 1 "$PC_DAEMON_LOG" 2>/dev/null)
+	printf 'version=%s\n' "$PC_VERSION"
+	printf 'module_dir=%s\n' "$MODDIR"
+	printf 'data_dir=%s\n' "$PC_DATA_DIR"
+	printf 'android=%s\n' "${_android:-unknown}"
+	printf 'sdk=%s\n' "${_sdk:-unknown}"
+	printf 'abi=%s\n' "${_abi:-unknown}"
+	printf 'kernel=%s\n' "$(uname -r 2>/dev/null)"
+	printf 'manager=%s\n' "$_manager"
+	printf 'inotifyd=%s\n' "$_inotify"
+	printf 'backlight=%s\n' "${PC_BACKLIGHT:-none}"
+	printf 'backlight_ok=%s\n' "$_backlight_ok"
+	printf 'screen_source=%s\n' "$_source"
+	printf 'data_writable=%s\n' "$_writable"
+	printf 'watchdog=%s\n' "$_running"
+	printf 'watcher=%s\n' "$_watcher"
+	printf 'last_daemon_error=%s\n' "$_last_err"
+}
+
+cmd_logs() {
+	_type=${1:-detail}
+	_n=${2:-300}
+	pc_is_uint "$_n" || _n=300
+	[ "$_n" -ge 1 ] || _n=1
+	[ "$_n" -le 1000 ] || _n=1000
+	case "$_type" in
+		detail) _file=$PC_DETAIL_LOG ;;
+		simple) _file=$PC_SIMPLE_LOG ;;
+		cleaned) _file=$PC_CLEANED_LOG ;;
+		watchdog) _file=$PC_DAEMON_LOG ;;
+		*) fail "invalid-log" ;;
+	esac
+	[ -r "$_file" ] || return 0
+	tail -n "$_n" "$_file" 2>/dev/null
+}
+
+pc_ensure_data || fail "data-init-failed"
+
+_cmd=${1:-status}
+shift 2>/dev/null || true
+case "$_cmd" in
+	status) cmd_status ;;
+	processes) cmd_processes ;;
+	apps) cmd_apps ;;
+	rules) cmd_rules ;;
+	rule-add) cmd_rule_add "$@" ;;
+	rule-toggle) cmd_rule_update toggle "$@" ;;
+	rule-delete) cmd_rule_update delete "$@" ;;
+	rules-reset) cmd_rules_reset ;;
+	app-set) cmd_app_set "$@" ;;
+	set) cmd_set "$@" ;;
+	start) cmd_start ;;
+	stop) cmd_stop ;;
+	reload) cmd_reload ;;
+	clean-now) cmd_clean_pass manual all ;;
+	clean-apps) cmd_clean_pass manual-apps apps ;;
+	clean-app)
+		need_fg "$@"
+		_pkg=$1
+		_main=${2:-1}
+		_child=${3:-1}
+		pc_valid_pkg "$_pkg" || fail "invalid-package"
+		pc_is_flag "$_main" || fail "invalid-main"
+		pc_is_flag "$_child" || fail "invalid-child"
+		[ "$_main" = "1" ] || [ "$_child" = "1" ] || fail "min-one"
+		pc_pid_is_protected_pkg "$_pkg" && fail "protected-app"
+		cmd_clean_pass manual-app app "$_pkg" "$_main" "$_child"
+		;;
+	clean-pid) cmd_clean_pid "$@" ;;
+	backup) cmd_backup ;;
+	doctor) cmd_doctor ;;
+	logs) cmd_logs "$@" ;;
+	version) printf '%s\n' "$PC_VERSION" ;;
+	*) fail "unknown-command" ;;
+esac
+exit 0

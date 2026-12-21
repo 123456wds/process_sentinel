@@ -1,0 +1,944 @@
+#!/system/bin/sh
+# Process Sentinel shared library.
+# Target shell: Android mksh (/system/bin/sh). Do not replace with bash.
+
+PC_VERSION="1.0.0"
+PC_POLL_SAVER="${SENTINEL_POLL_SAVER:-180}"
+PC_POLL_BALANCED="${SENTINEL_POLL_BALANCED:-45}"
+PC_OFF_INTERVAL="${SENTINEL_OFF_INTERVAL:-1800}"
+PC_PULSE_SECONDS="${SENTINEL_PULSE_SECONDS:-5}"
+PC_SCREEN_TICK="${SENTINEL_SCREEN_TICK:-30}"
+PC_LOG_MAX_BYTES=524288
+PC_LOG_KEEP_LINES=2000
+
+PC_DATA_DIR="${SENTINEL_DATA:-/data/adb/process_sentinel}"
+PC_PROC_ROOT="${SENTINEL_PROC:-/proc}"
+PC_SDCARD_DIR="${SENTINEL_SDCARD_DIR:-/sdcard/Download/ProcessSentinel}"
+PC_BACKLIGHT="${SENTINEL_BACKLIGHT:-}"
+
+PC_CONFIG="$PC_DATA_DIR/config.conf"
+PC_RULES="$PC_DATA_DIR/rules.tsv"
+PC_APPS="$PC_DATA_DIR/apps.tsv"
+PC_STATE="$PC_DATA_DIR/state/state.conf"
+PC_PID="$PC_DATA_DIR/state/watchdog.pid"
+PC_WATCHER_PID="$PC_DATA_DIR/state/watcher.pid"
+PC_WAKE_FIFO="$PC_DATA_DIR/state/wake.fifo"
+PC_RELOAD_INFO="$PC_DATA_DIR/state/reload.info"
+PC_PHASE_FILE="$PC_DATA_DIR/state/phase"
+PC_LOCK="$PC_DATA_DIR/.lock"
+PC_LOGS="$PC_DATA_DIR/logs"
+PC_DETAIL_LOG="$PC_LOGS/detail.log"
+PC_SIMPLE_LOG="$PC_LOGS/simple.log"
+PC_CLEANED_LOG="$PC_LOGS/cleaned.log"
+PC_DAEMON_LOG="$PC_LOGS/watchdog.log"
+PC_BACKUP_DIR="$PC_DATA_DIR/backups"
+
+# ---------------------------------------------------------------------------
+# Data directory, atomic writes
+# ---------------------------------------------------------------------------
+
+pc_ensure_data() {
+	[ -d "$PC_DATA_DIR" ] || mkdir -p "$PC_DATA_DIR" 2>/dev/null || return 1
+	mkdir -p "$PC_LOGS" "$PC_DATA_DIR/state" "$PC_BACKUP_DIR" 2>/dev/null || return 1
+	chmod 0700 "$PC_DATA_DIR" "$PC_LOGS" "$PC_DATA_DIR/state" "$PC_BACKUP_DIR" 2>/dev/null
+	if [ -n "${MODDIR:-}" ] && [ -d "$MODDIR/defaults" ]; then
+		[ -f "$PC_CONFIG" ] || cp "$MODDIR/defaults/config.conf" "$PC_CONFIG" 2>/dev/null
+		[ -f "$PC_RULES" ] || cp "$MODDIR/defaults/rules.tsv" "$PC_RULES" 2>/dev/null
+		[ -f "$PC_APPS" ] || cp "$MODDIR/defaults/apps.tsv" "$PC_APPS" 2>/dev/null
+	fi
+	[ -f "$PC_CONFIG" ] || printf 'ENABLED=1\nMODE=saver\nCLEAN_MAIN=1\nCLEAN_CHILD=1\n' > "$PC_CONFIG"
+	[ -f "$PC_RULES" ] || : > "$PC_RULES"
+	[ -f "$PC_APPS" ] || : > "$PC_APPS"
+	[ -f "$PC_STATE" ] || : > "$PC_STATE"
+	chmod 0600 "$PC_CONFIG" "$PC_RULES" "$PC_APPS" "$PC_STATE" 2>/dev/null
+	return 0
+}
+
+pc_atomic_write() {
+	_pw_path=$1
+	_pw_tmp="${_pw_path}.tmp.$$"
+	cat > "$_pw_tmp" 2>/dev/null || {
+		rm -f "$_pw_tmp" 2>/dev/null
+		return 1
+	}
+	chmod 0600 "$_pw_tmp" 2>/dev/null
+	mv -f "$_pw_tmp" "$_pw_path" 2>/dev/null || {
+		rm -f "$_pw_tmp" 2>/dev/null
+		return 1
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+pc_mode_interval() {
+	if [ "${MODE:-saver}" = "balanced" ]; then
+		printf '%s' "$PC_POLL_BALANCED"
+	else
+		printf '%s' "$PC_POLL_SAVER"
+	fi
+}
+
+pc_is_uint() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+pc_is_flag() {
+	case "${1:-}" in
+		0|1) return 0 ;;
+	esac
+	return 1
+}
+
+pc_valid_mode() {
+	case "${1:-}" in
+		saver|balanced) return 0 ;;
+	esac
+	return 1
+}
+
+pc_valid_pkg() {
+	_pv_pkg=${1:-}
+	case "$_pv_pkg" in
+		''|*[!A-Za-z0-9_.]*) return 1 ;;
+		[A-Za-z]*) ;;
+		*) return 1 ;;
+	esac
+	case "$_pv_pkg" in
+		*.*) ;;
+		*) return 1 ;;
+	esac
+	case "$_pv_pkg" in
+		*..*|*._*|*_.) return 1 ;;
+	esac
+	return 0
+}
+
+pc_valid_rule_name() {
+	_pv_name=${1:-}
+	_pv_mode=${2:-exact}
+	case "$_pv_name" in
+		''|*[!A-Za-z0-9_.:-]*) return 1 ;;
+	esac
+	if [ "${#_pv_name}" -lt 3 ]; then
+		return 1
+	fi
+	if [ "$_pv_mode" = "fuzzy" ] && [ "${#_pv_name}" -lt 4 ]; then
+		return 1
+	fi
+	case "$_pv_name" in
+		.*|*.) return 1 ;;
+	esac
+	case "$_pv_name" in
+		*[A-Za-z0-9]*) ;;
+		*) return 1 ;;
+	esac
+	return 0
+}
+
+pc_fmt_mb() {
+	_fm_kb=${1:-0}
+	pc_is_uint "$_fm_kb" || _fm_kb=0
+	_fm_t=$(( (_fm_kb * 10 + 512) / 1024 ))
+	printf '%s.%s MB' "$(( _fm_t / 10 ))" "$(( _fm_t % 10 ))"
+}
+
+# ---------------------------------------------------------------------------
+# Configuration and state (line based, validated, never sourced)
+# ---------------------------------------------------------------------------
+
+pc_load_config() {
+	ENABLED=1
+	MODE=saver
+	CLEAN_MAIN=1
+	CLEAN_CHILD=1
+	[ -r "$PC_CONFIG" ] || return 0
+	while IFS='=' read -r _lc_key _lc_val || [ -n "$_lc_key" ]; do
+		case "$_lc_key" in
+			ENABLED)
+				if pc_is_flag "$_lc_val"; then ENABLED=$_lc_val; fi
+				;;
+			MODE)
+				if pc_valid_mode "$_lc_val"; then MODE=$_lc_val; fi
+				;;
+			CLEAN_MAIN)
+				if pc_is_flag "$_lc_val"; then CLEAN_MAIN=$_lc_val; fi
+				;;
+			CLEAN_CHILD)
+				if pc_is_flag "$_lc_val"; then CLEAN_CHILD=$_lc_val; fi
+				;;
+		esac
+	done < "$PC_CONFIG"
+	return 0
+}
+
+pc_save_config() {
+	{
+		printf '# Process Sentinel user configuration.\n'
+		printf '# Values are validated by pcctl; keep one KEY=VALUE per line.\n'
+		printf 'ENABLED=%s\n' "$ENABLED"
+		printf 'MODE=%s\n' "$MODE"
+		printf 'CLEAN_MAIN=%s\n' "$CLEAN_MAIN"
+		printf 'CLEAN_CHILD=%s\n' "$CLEAN_CHILD"
+	} | pc_atomic_write "$PC_CONFIG"
+}
+
+pc_load_state() {
+	S_STARTED=0
+	S_SCREEN=unknown
+	S_PHASE=idle
+	S_LAST_POLL=0
+	S_LAST_CLEAN=0
+	S_LAST_SOURCE=""
+	S_TODAY=""
+	S_TODAY_KILLS=0
+	S_TODAY_FREED_KB=0
+	S_TODAY_PASSES=0
+	S_TOTAL_KILLS=0
+	S_RELOADS=0
+	S_LAST_RELOAD_AT=0
+	S_LAST_RELOAD_OLD=""
+	S_LAST_RELOAD_NEW=""
+	S_LAST_RELOAD_RESIDUE=0
+	[ -r "$PC_STATE" ] || return 0
+	while IFS='=' read -r _ls_key _ls_val || [ -n "$_ls_key" ]; do
+		case "$_ls_key" in
+			STARTED) pc_is_uint "$_ls_val" && S_STARTED=$_ls_val ;;
+			SCREEN) S_SCREEN=$_ls_val ;;
+			PHASE) S_PHASE=$_ls_val ;;
+			LAST_POLL) pc_is_uint "$_ls_val" && S_LAST_POLL=$_ls_val ;;
+			LAST_CLEAN) pc_is_uint "$_ls_val" && S_LAST_CLEAN=$_ls_val ;;
+			LAST_SOURCE) S_LAST_SOURCE=$_ls_val ;;
+			TODAY) S_TODAY=$_ls_val ;;
+			TODAY_KILLS) pc_is_uint "$_ls_val" && S_TODAY_KILLS=$_ls_val ;;
+			TODAY_FREED_KB) pc_is_uint "$_ls_val" && S_TODAY_FREED_KB=$_ls_val ;;
+			TODAY_PASSES) pc_is_uint "$_ls_val" && S_TODAY_PASSES=$_ls_val ;;
+			TOTAL_KILLS) pc_is_uint "$_ls_val" && S_TOTAL_KILLS=$_ls_val ;;
+			RELOADS) pc_is_uint "$_ls_val" && S_RELOADS=$_ls_val ;;
+			LAST_RELOAD_AT) pc_is_uint "$_ls_val" && S_LAST_RELOAD_AT=$_ls_val ;;
+			LAST_RELOAD_OLD) S_LAST_RELOAD_OLD=$_ls_val ;;
+			LAST_RELOAD_NEW) S_LAST_RELOAD_NEW=$_ls_val ;;
+			LAST_RELOAD_RESIDUE) pc_is_uint "$_ls_val" && S_LAST_RELOAD_RESIDUE=$_ls_val ;;
+		esac
+	done < "$PC_STATE"
+	return 0
+}
+
+pc_save_state() {
+	{
+		printf 'STARTED=%s\n' "$S_STARTED"
+		printf 'SCREEN=%s\n' "$S_SCREEN"
+		printf 'PHASE=%s\n' "$S_PHASE"
+		printf 'LAST_POLL=%s\n' "$S_LAST_POLL"
+		printf 'LAST_CLEAN=%s\n' "$S_LAST_CLEAN"
+		printf 'LAST_SOURCE=%s\n' "$S_LAST_SOURCE"
+		printf 'TODAY=%s\n' "$S_TODAY"
+		printf 'TODAY_KILLS=%s\n' "$S_TODAY_KILLS"
+		printf 'TODAY_FREED_KB=%s\n' "$S_TODAY_FREED_KB"
+		printf 'TODAY_PASSES=%s\n' "$S_TODAY_PASSES"
+		printf 'TOTAL_KILLS=%s\n' "$S_TOTAL_KILLS"
+		printf 'RELOADS=%s\n' "$S_RELOADS"
+		printf 'LAST_RELOAD_AT=%s\n' "$S_LAST_RELOAD_AT"
+		printf 'LAST_RELOAD_OLD=%s\n' "$S_LAST_RELOAD_OLD"
+		printf 'LAST_RELOAD_NEW=%s\n' "$S_LAST_RELOAD_NEW"
+		printf 'LAST_RELOAD_RESIDUE=%s\n' "$S_LAST_RELOAD_RESIDUE"
+	} | pc_atomic_write "$PC_STATE"
+}
+
+pc_roll_day() {
+	_rd_today=$(date +%Y-%m-%d)
+	if [ "$S_TODAY" != "$_rd_today" ]; then
+		S_TODAY=$_rd_today
+		S_TODAY_KILLS=0
+		S_TODAY_FREED_KB=0
+		S_TODAY_PASSES=0
+		return 0
+	fi
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# Lock: mkdir is atomic and available on every Android shell.
+# ---------------------------------------------------------------------------
+
+pc_lock_acquire() {
+	_la_try=0
+	while ! mkdir "$PC_LOCK" 2>/dev/null; do
+		_la_owner=""
+		[ -r "$PC_LOCK/pid" ] && IFS= read -r _la_owner < "$PC_LOCK/pid"
+		if [ -n "$_la_owner" ] && ! kill -0 "$_la_owner" 2>/dev/null; then
+			rm -rf "$PC_LOCK" 2>/dev/null
+			continue
+		fi
+		_la_try=$(( _la_try + 1 ))
+		if [ "$_la_try" -ge 100 ]; then
+			return 1
+		fi
+		sleep 0.05
+	done
+	printf '%s\n' "$$" > "$PC_LOCK/pid"
+	return 0
+}
+
+pc_lock_release() {
+	rm -f "$PC_LOCK/pid" 2>/dev/null
+	rmdir "$PC_LOCK" 2>/dev/null
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Logging (tab separated so the WebUI can parse without JSON tools)
+# ---------------------------------------------------------------------------
+
+pc_log_detail() {
+	_ld_stamp=$1
+	_ld_source=$2
+	shift 2
+	printf '%s\t[%s]\t%s\n' "$_ld_stamp" "$_ld_source" "$*" >> "$PC_DETAIL_LOG"
+}
+
+pc_log_simple() {
+	_ls_stamp=$1
+	_ls_source=$2
+	_ls_msg=$3
+	printf '%s\t[%s]\t%s\n' "$_ls_stamp" "$_ls_source" "$_ls_msg" >> "$PC_SIMPLE_LOG"
+}
+
+pc_log_cleaned() {
+	# timestamp, pid, uid, process name, freed Kbytes, matched rule/app, source
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+		"$1" "$2" "$3" "$4" "$5" "$6" "$7" >> "$PC_CLEANED_LOG"
+}
+
+pc_log_daemon() {
+	printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$PC_DAEMON_LOG"
+}
+
+pc_rotate_logs() {
+	for _rl_file in "$PC_DETAIL_LOG" "$PC_SIMPLE_LOG" "$PC_CLEANED_LOG" "$PC_DAEMON_LOG"; do
+		[ -f "$_rl_file" ] || continue
+		_rl_size=$(wc -c < "$_rl_file" 2>/dev/null) || continue
+		pc_is_uint "$_rl_size" || continue
+		if [ "$_rl_size" -gt "$PC_LOG_MAX_BYTES" ]; then
+			if tail -n "$PC_LOG_KEEP_LINES" "$_rl_file" > "${_rl_file}.tmp" 2>/dev/null; then
+				_rl_new=$(wc -c < "${_rl_file}.tmp" 2>/dev/null)
+				pc_is_uint "$_rl_new" || _rl_new=$_rl_size
+				# A single oversized line (or very long lines) must not defeat
+				# the byte cap. Keep the newest bytes, even if that cuts a line;
+				# normal logs are line-oriented and will not hit this branch.
+				if [ "$_rl_new" -gt "$PC_LOG_MAX_BYTES" ]; then
+					tail -c "$PC_LOG_MAX_BYTES" "$_rl_file" > "${_rl_file}.tmp" 2>/dev/null
+				fi
+				mv -f "${_rl_file}.tmp" "$_rl_file" 2>/dev/null
+			else
+				rm -f "${_rl_file}.tmp" 2>/dev/null
+			fi
+		fi
+	done
+}
+
+# ---------------------------------------------------------------------------
+# Screen state and process identity
+# ---------------------------------------------------------------------------
+
+pc_discover_backlight() {
+	[ -n "$PC_BACKLIGHT" ] && [ -e "$PC_BACKLIGHT" ] && return 0
+	for _db_path in \
+		/sys/class/leds/lcd-backlight/brightness \
+		/sys/class/backlight/*/brightness \
+		/sys/class/leds/*panel*/brightness \
+		/sys/class/leds/*lcd*/brightness; do
+		if [ -r "$_db_path" ]; then
+			PC_BACKLIGHT=$_db_path
+			return 0
+		fi
+	done
+	PC_BACKLIGHT=""
+	return 1
+}
+
+# Returns 0 when the screen is interactive, 1 when asleep. Unknown is treated
+# as awake so a working autostart never turns into a permanent sleep.
+pc_screen_on() {
+	_sc_prop=$(getprop debug.tracing.screen_state 2>/dev/null)
+	case "$_sc_prop" in
+		2|3) return 0 ;;
+		0|1) return 1 ;;
+	esac
+	if [ -n "$PC_BACKLIGHT" ] && [ -r "$PC_BACKLIGHT" ]; then
+		IFS= read -r _sc_level < "$PC_BACKLIGHT" 2>/dev/null
+		case "$_sc_level" in
+			''|*[!0-9]*) ;;
+			*)
+				if [ "$_sc_level" -gt 0 ]; then
+					return 0
+				fi
+				return 1
+				;;
+		esac
+	fi
+	_sc_dump=$(dumpsys power 2>/dev/null)
+	case "$_sc_dump" in
+		*mWakefulness=Awake*|*mInteractive=true*|*mScreenOn=true*) return 0 ;;
+		*mWakefulness=Asleep*|*mWakefulness=Dozing*|*mInteractive=false*) return 1 ;;
+	esac
+	return 0
+}
+
+pc_screen_text() {
+	if pc_screen_on; then
+		printf 'on'
+	else
+		printf 'off'
+	fi
+}
+
+pc_pid_alive() {
+	pc_is_uint "${1:-}" || return 1
+	kill -0 "$1" 2>/dev/null
+}
+
+pc_cmdline_has() {
+	_cm_pid=${1:-}
+	_cm_needle=${2:-}
+	pc_is_uint "$_cm_pid" || return 1
+	[ -r "$PC_PROC_ROOT/$_cm_pid/cmdline" ] || return 1
+	_cm_got=0
+	while IFS= read -r -d '' _cm_arg; do
+		_cm_got=1
+		[ "$_cm_arg" = "$_cm_needle" ] && return 0
+	done < "$PC_PROC_ROOT/$_cm_pid/cmdline" 2>/dev/null
+	# Some Android/mksh combinations return EOF on the direct procfs read for
+	# a freshly backgrounded shell-script child. Fall back to a NUL-to-newline
+	# conversion, but only when the direct pass saw no arguments at all.
+	[ "$_cm_got" = "1" ] && return 1
+	_cm_text="
+$(tr '\0' '\n' < "$PC_PROC_ROOT/$_cm_pid/cmdline" 2>/dev/null)
+"
+	case "$_cm_text" in
+		*"
+$_cm_needle
+"*) return 0 ;;
+	esac
+	return 1
+}
+
+pc_pid_is_watchdog() {
+	_pw_pid=${1:-}
+	pc_pid_alive "$_pw_pid" || return 1
+	pc_cmdline_has "$_pw_pid" "$MODDIR/bin/watchdog.sh"
+}
+
+pc_pid_is_watcher() {
+	_pw_pid=${1:-}
+	pc_pid_alive "$_pw_pid" || return 1
+	pc_cmdline_has "$_pw_pid" "$MODDIR/bin/screen_event.sh"
+}
+
+pc_pid_from_file() {
+	_pf_file=$1
+	_pf_pid=""
+	[ -r "$_pf_file" ] && IFS= read -r _pf_pid < "$_pf_file"
+	pc_is_uint "$_pf_pid" || _pf_pid=""
+	printf '%s' "$_pf_pid"
+}
+
+pc_proc_rss_kb() {
+	_pr_pid=$1
+	PI_RSS_KB=0
+	# VmRSS is already in KiB and is independent of the kernel page size
+	# (important on 16 KiB page devices). statm remains a fallback for old or
+	# restricted procfs mounts.
+	if [ -r "$PC_PROC_ROOT/$_pr_pid/status" ]; then
+		while read -r _pr_key _pr_val _pr_rest; do
+			if [ "$_pr_key" = "VmRSS:" ]; then
+				pc_is_uint "$_pr_val" && PI_RSS_KB=$_pr_val
+				return 0
+			fi
+		done < "$PC_PROC_ROOT/$_pr_pid/status"
+	fi
+	if IFS=' ' read -r _pr_size _pr_res _pr_rest < "$PC_PROC_ROOT/$_pr_pid/statm" 2>/dev/null; then
+		pc_is_uint "$_pr_res" || _pr_res=0
+		# Fallback only: statm reports pages; assume the common 4 KiB size.
+		PI_RSS_KB=$(( _pr_res * 4 ))
+	fi
+	return 0
+}
+
+pc_proc_cpu_ticks() {
+	_pc_pid=$1
+	PI_CPU_TICKS=0
+	[ -r "$PC_PROC_ROOT/$_pc_pid/stat" ] || return 0
+	IFS= read -r _pc_stat < "$PC_PROC_ROOT/$_pc_pid/stat" 2>/dev/null || return 0
+	_pc_rest=${_pc_stat##*) }
+	set -- $_pc_rest
+	_pc_utime=${12:-0}
+	_pc_stime=${13:-0}
+	if pc_is_uint "$_pc_utime" && pc_is_uint "$_pc_stime"; then
+		PI_CPU_TICKS=$(( _pc_utime + _pc_stime ))
+	fi
+	return 0
+}
+
+pc_pid_is_protected_pkg() {
+	case "${1:-}" in
+		android|\
+		com.android.systemui|com.android.phone|com.android.settings|\
+		com.android.providers.settings|com.android.providers.telephony|\
+		com.android.providers.contacts|com.android.providers.downloads|\
+		com.android.providers.media.module|com.android.providers.userdictionary|\
+		com.android.networkstack|com.google.android.networkstack|\
+		com.android.networkstack.tethering|com.android.networkstack.permissionconfig|\
+		com.android.bluetooth|com.android.nfc|com.android.se|\
+		com.android.shell|com.android.permissioncontroller|\
+		com.google.android.permissioncontroller|com.android.externalstorage|\
+		com.android.documentsui|com.android.server.telecom|com.android.localtransport|\
+		com.android.keychain|com.android.certinstaller|com.android.vpndialogs|\
+		com.android.wifi.resources|com.android.safetycenter.resources|\
+		com.google.android.gms|com.google.android.gsf|com.android.vending|\
+		com.android.inputmethod.latin|com.google.android.inputmethod.latin|\
+		com.sohu.inputmethod.sogou|com.baidu.input|com.iflytek.inputmethod|\
+		com.miui.home|com.miui.securitycenter|com.miui.securitycore|\
+		com.miui.powerkeeper|com.miui.rom|\
+		com.topjohnwu.magisk|io.github.a13e300.ksuwebui|\
+		com.dergoogler.mmrl|com.dergoogler.mmrl.webui|\
+		me.weishu.kernelsu|com.rifsxd.ksunext|me.bmax.apatch|\
+		com.kingroot.kinguser|eu.chainfire.supersu|com.kingo.root)
+			return 0
+			;;
+	esac
+	return 1
+}
+
+# Reads /proc/<pid>/cmdline and /proc/<pid>/status into PI_*.
+# Absolute path processes and uid 0 are protected. This deliberately keeps
+# shells, magiskd, ksud, native daemons and our own scripts out of reach.
+pc_proc_info() {
+	PI_PID=${1:-}
+	PI_NAME=""
+	PI_UID=""
+	PI_BASE=""
+	PI_IS_MAIN=0
+	PI_PROTECTED=0
+	PI_REASON=""
+	pc_is_uint "$PI_PID" || return 1
+	[ -r "$PC_PROC_ROOT/$PI_PID/cmdline" ] || return 1
+	IFS= read -r -d '' PI_NAME < "$PC_PROC_ROOT/$PI_PID/cmdline" 2>/dev/null
+	[ -n "$PI_NAME" ] || return 1
+	[ -r "$PC_PROC_ROOT/$PI_PID/status" ] || return 1
+	while read -r _pi_key _pi_val _pi_rest; do
+		if [ "$_pi_key" = "Uid:" ]; then
+			PI_UID=$_pi_val
+			break
+		fi
+	done < "$PC_PROC_ROOT/$PI_PID/status"
+	pc_is_uint "$PI_UID" || return 1
+	PI_BASE=${PI_NAME%%:*}
+	if [ "$PI_NAME" = "$PI_BASE" ]; then
+		PI_IS_MAIN=1
+	fi
+	if [ "$PI_UID" = "0" ]; then
+		PI_PROTECTED=1
+		PI_REASON=root
+	elif [ "${PI_NAME#/}" != "$PI_NAME" ]; then
+		PI_PROTECTED=1
+		PI_REASON=path
+	else
+		case "$PI_NAME" in
+			init|kthreadd|ksoftirqd*|migration*|rcu_*|\
+			zygote|zygote64|system_server|servicemanager|hwservicemanager|\
+			vndservicemanager|surfaceflinger|audioserver|cameraserver|\
+			mediaserver|mediaextractor|mediametrics|drmserver|gatekeeperd|\
+			installd|keystore|keystore2|lmkd|logd|healthd|charger|adbd|\
+			statsd|traced|traced_probes|traced_perf|tombstoned|dumpstate|\
+			bugreportd|credstore|netd|vold|vold_prepare_subdirs|wificond|\
+			wlansupplicant|vendor_modprobe|ueventd|watchdogd)
+				PI_PROTECTED=1
+				PI_REASON=system
+				;;
+		esac
+		if [ "$PI_PROTECTED" = "0" ] && pc_pid_is_protected_pkg "$PI_BASE"; then
+			PI_PROTECTED=1
+			PI_REASON=system
+		fi
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Rule and app list caches (used by status and the cleaner)
+# ---------------------------------------------------------------------------
+
+pc_load_rule_lists() {
+	RL_EXACT=""
+	RL_FUZZY=""
+	RL_ACTIVE=0
+	RL_TOTAL=0
+	[ -r "$PC_RULES" ] || return 0
+	while IFS='	' read -r _lr_id _lr_en _lr_mode _lr_name || [ -n "$_lr_id" ]; do
+		[ -n "$_lr_id" ] || continue
+		case "$_lr_id" in \#*) continue ;; esac
+		RL_TOTAL=$(( RL_TOTAL + 1 ))
+		[ "$_lr_en" = "1" ] || continue
+		case "$_lr_mode" in
+			exact)
+				RL_EXACT="$RL_EXACT $_lr_name"
+				RL_ACTIVE=$(( RL_ACTIVE + 1 ))
+				;;
+			fuzzy)
+				RL_FUZZY="$RL_FUZZY $_lr_name"
+				RL_ACTIVE=$(( RL_ACTIVE + 1 ))
+				;;
+		esac
+	done < "$PC_RULES"
+	return 0
+}
+
+pc_load_app_lists() {
+	AL_MAIN=""
+	AL_CHILD=""
+	AL_SELECTED=0
+	[ -r "$PC_APPS" ] || return 0
+	while IFS='	' read -r _la_pkg _la_main _la_child || [ -n "$_la_pkg" ]; do
+		[ -n "$_la_pkg" ] || continue
+		case "$_la_pkg" in \#*) continue ;; esac
+		AL_SELECTED=$(( AL_SELECTED + 1 ))
+		if [ "$CLEAN_MAIN" = "1" ] && [ "$_la_main" = "1" ]; then
+			AL_MAIN="$AL_MAIN $_la_pkg"
+		fi
+		if [ "$CLEAN_CHILD" = "1" ] && [ "$_la_child" = "1" ]; then
+			AL_CHILD="$AL_CHILD $_la_pkg"
+		fi
+	done < "$PC_APPS"
+	return 0
+}
+
+pc_match_rule() {
+	for _mr_rule in $RL_EXACT; do
+		if [ "$PI_NAME" = "$_mr_rule" ]; then
+			PM_MATCH="rule:$_mr_rule"
+			return 0
+		fi
+	done
+	for _mr_rule in $RL_FUZZY; do
+		case "$PI_NAME" in
+			*"$_mr_rule"*)
+				PM_MATCH="rule:$_mr_rule (模糊)"
+				return 0
+				;;
+		esac
+	done
+	return 1
+}
+
+pc_match_app() {
+	if [ "$PI_IS_MAIN" = "1" ]; then
+		_ma_list=$AL_MAIN
+	else
+		_ma_list=$AL_CHILD
+	fi
+	for _ma_pkg in $_ma_list; do
+		if [ "$PI_BASE" = "$_ma_pkg" ]; then
+			PM_MATCH="app:$_ma_pkg"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# One bounded cleaning pass.
+# pc_clean_pass <source> <mode:all|apps|app> <target> <main> <child> <budget_s>
+# Updates S_* counters and PL_* results. Caller must hold the lock and must
+# call pc_roll_day + pc_save_state around it.
+# ---------------------------------------------------------------------------
+
+pc_clean_pass() {
+	CP_SOURCE=${1:-manual}
+	CP_MODE=${2:-all}
+	CP_TARGET=${3:-}
+	CP_WANT_MAIN=${4:-1}
+	CP_WANT_CHILD=${5:-1}
+	CP_BUDGET=${6:-0}
+	CP_START=$(date +%s)
+	CP_STAMP=$(date '+%Y-%m-%d %H:%M:%S')
+	CP_DEADLINE=0
+	if pc_is_uint "$CP_BUDGET" && [ "$CP_BUDGET" -gt 0 ]; then
+		CP_DEADLINE=$(( CP_START + CP_BUDGET ))
+	fi
+	CP_KILLED=0
+	CP_FREED=0
+	CP_SCANNED=0
+	CP_TRUNCATED=0
+	pc_load_config
+	pc_load_rule_lists
+	pc_load_app_lists
+
+	for _cp_path in "$PC_PROC_ROOT"/[0-9]*; do
+		[ -d "$_cp_path" ] || continue
+		_cp_pid=${_cp_path##*/}
+		pc_is_uint "$_cp_pid" || continue
+		if [ "$CP_DEADLINE" -gt 0 ] && [ $(( CP_SCANNED % 8 )) -eq 0 ]; then
+			_cp_now=$(date +%s)
+			if [ "$_cp_now" -ge "$CP_DEADLINE" ]; then
+				CP_TRUNCATED=1
+				break
+			fi
+		fi
+		CP_SCANNED=$(( CP_SCANNED + 1 ))
+		pc_proc_info "$_cp_pid" || continue
+		[ "$PI_PROTECTED" = "0" ] || continue
+		CP_MATCH=""
+		case "$CP_MODE" in
+			all)
+				if pc_match_rule; then
+					CP_MATCH=$PM_MATCH
+				elif pc_match_app; then
+					CP_MATCH=$PM_MATCH
+				fi
+				;;
+			apps)
+				if pc_match_app; then CP_MATCH=$PM_MATCH; fi
+				;;
+			app)
+				if [ "$PI_BASE" = "$CP_TARGET" ]; then
+					if [ "$PI_IS_MAIN" = "1" ] && [ "$CP_WANT_MAIN" = "1" ]; then
+						CP_MATCH="app:$CP_TARGET"
+					elif [ "$PI_IS_MAIN" = "0" ] && [ "$CP_WANT_CHILD" = "1" ]; then
+						CP_MATCH="app:$CP_TARGET"
+					fi
+				fi
+				;;
+		esac
+		[ -n "$CP_MATCH" ] || continue
+		pc_proc_rss_kb "$_cp_pid"
+		_cp_rss=$PI_RSS_KB
+		if kill -9 "$_cp_pid" 2>/dev/null; then
+			CP_KILLED=$(( CP_KILLED + 1 ))
+			CP_FREED=$(( CP_FREED + _cp_rss ))
+			pc_log_detail "$CP_STAMP" "$CP_SOURCE" \
+				"KILL pid=$_cp_pid uid=$PI_UID name=$PI_NAME match=$CP_MATCH freed_kb=$_cp_rss"
+			pc_log_cleaned "$CP_STAMP" "$_cp_pid" "$PI_UID" "$PI_NAME" "$_cp_rss" "$CP_MATCH" "$CP_SOURCE"
+		else
+			pc_log_detail "$CP_STAMP" "$CP_SOURCE" \
+				"GONE pid=$_cp_pid name=$PI_NAME match=$CP_MATCH (already exited)"
+		fi
+	done
+
+	CP_END=$(date +%s)
+	CP_DURATION=$(( CP_END - CP_START ))
+	S_LAST_POLL=$CP_START
+	if [ "$CP_KILLED" -gt 0 ] || [ "$CP_MODE" != "all" ] || [ "$CP_SOURCE" != "auto" ]; then
+		S_LAST_CLEAN=$CP_END
+		S_LAST_SOURCE=$CP_SOURCE
+	fi
+	S_TODAY_KILLS=$(( S_TODAY_KILLS + CP_KILLED ))
+	S_TODAY_FREED_KB=$(( S_TODAY_FREED_KB + CP_FREED ))
+	S_TODAY_PASSES=$(( S_TODAY_PASSES + 1 ))
+	S_TOTAL_KILLS=$(( S_TOTAL_KILLS + CP_KILLED ))
+
+	_cp_mb=$(pc_fmt_mb "$CP_FREED")
+	if [ "$CP_KILLED" -gt 0 ] || [ "$CP_SOURCE" != "auto" ]; then
+		pc_log_simple "$CP_STAMP" "$CP_SOURCE" \
+			"清理 $CP_KILLED 个进程 · 释放 $_cp_mb"
+	fi
+	if [ "$CP_TRUNCATED" = "1" ]; then
+		pc_log_detail "$CP_STAMP" "GUARD" \
+			"budget ${CP_BUDGET}s reached after $CP_SCANNED processes; remaining work skipped"
+	fi
+	pc_log_detail "$CP_STAMP" "$CP_SOURCE" \
+		"PASS mode=$CP_MODE scanned=$CP_SCANNED killed=$CP_KILLED freed_kb=$CP_FREED duration=${CP_DURATION}s truncated=$CP_TRUNCATED"
+
+	PL_KILLED=$CP_KILLED
+	PL_FREED_KB=$CP_FREED
+	PL_TRUNCATED=$CP_TRUNCATED
+	PL_SCANNED=$CP_SCANNED
+	PL_DURATION=$CP_DURATION
+	PL_PASS_START=$CP_START
+	return 0
+}
+
+# Clean a concrete PID. Caller holds the lock and has loaded/rolled state.
+pc_clean_pid() {
+	_pcp_pid=${1:-}
+	_pcp_expect_uid=${2:-}
+	_pcp_stamp=$(date '+%Y-%m-%d %H:%M:%S')
+	_pcp_now=$(date +%s)
+	PL_KILLED=0
+	PL_FREED_KB=0
+	PL_ERROR=""
+	if ! pc_is_uint "$_pcp_pid"; then
+		PL_ERROR="invalid"
+		return 2
+	fi
+	if ! pc_proc_info "$_pcp_pid"; then
+		PL_ERROR="gone"
+		return 2
+	fi
+	if [ "$PI_PROTECTED" = "1" ]; then
+		PL_ERROR="protected"
+		return 3
+	fi
+	if [ -n "$_pcp_expect_uid" ] && [ "$_pcp_expect_uid" != "$PI_UID" ]; then
+		PL_ERROR="uid-mismatch"
+		return 4
+	fi
+	pc_proc_rss_kb "$_pcp_pid"
+	_pcp_rss=$PI_RSS_KB
+	if kill -9 "$_pcp_pid" 2>/dev/null; then
+		PL_KILLED=1
+		PL_FREED_KB=$_pcp_rss
+		pc_log_detail "$_pcp_stamp" "pid" \
+			"KILL pid=$_pcp_pid uid=$PI_UID name=$PI_NAME match=pid:$_pcp_pid freed_kb=$_pcp_rss"
+		pc_log_cleaned "$_pcp_stamp" "$_pcp_pid" "$PI_UID" "$PI_NAME" "$_pcp_rss" "pid:$_pcp_pid" "pid"
+		S_LAST_CLEAN=$_pcp_now
+		S_LAST_SOURCE=pid
+		S_LAST_POLL=$_pcp_now
+		S_TODAY_KILLS=$(( S_TODAY_KILLS + 1 ))
+		S_TODAY_FREED_KB=$(( S_TODAY_FREED_KB + _pcp_rss ))
+		S_TODAY_PASSES=$(( S_TODAY_PASSES + 1 ))
+		S_TOTAL_KILLS=$(( S_TOTAL_KILLS + 1 ))
+		pc_log_simple "$_pcp_stamp" "pid" "清理 PID $_pcp_pid（$PI_NAME）· 释放 $(pc_fmt_mb "$_pcp_rss")"
+		return 0
+	fi
+	pc_log_detail "$_pcp_stamp" "pid" "GONE pid=$_pcp_pid name=$PI_NAME (already exited)"
+	PL_ERROR="gone"
+	return 2
+}
+
+# ---------------------------------------------------------------------------
+# Runtime process management
+# ---------------------------------------------------------------------------
+
+pc_stop_runtime() {
+	_sr_residue=0
+	_sr_wpid=$(pc_pid_from_file "$PC_WATCHER_PID")
+	if [ -n "$_sr_wpid" ] && pc_pid_is_watcher "$_sr_wpid"; then
+		kill -9 "$_sr_wpid" 2>/dev/null && _sr_residue=$(( _sr_residue + 1 ))
+	fi
+	_sr_pid=$(pc_pid_from_file "$PC_PID")
+	if [ -n "$_sr_pid" ] && pc_pid_is_watchdog "$_sr_pid"; then
+		kill -TERM "$_sr_pid" 2>/dev/null
+		_sr_i=0
+		while kill -0 "$_sr_pid" 2>/dev/null && [ "$_sr_i" -lt 20 ]; do
+			sleep 0.05
+			_sr_i=$(( _sr_i + 1 ))
+		done
+		if kill -0 "$_sr_pid" 2>/dev/null; then
+			kill -9 "$_sr_pid" 2>/dev/null && _sr_residue=$(( _sr_residue + 1 ))
+		fi
+	fi
+	# Reap leftovers even when a pid file was lost or the daemon was SIGKILLed.
+	for _sr_path in "$PC_PROC_ROOT"/[0-9]*; do
+		[ -d "$_sr_path" ] || continue
+		_sr_other=${_sr_path##*/}
+		pc_is_uint "$_sr_other" || continue
+		[ "$_sr_other" = "$$" ] && continue
+		if pc_cmdline_has "$_sr_other" "$MODDIR/bin/screen_event.sh"; then
+			kill -9 "$_sr_other" 2>/dev/null && _sr_residue=$(( _sr_residue + 1 ))
+		fi
+		if pc_cmdline_has "$_sr_other" "$MODDIR/bin/watchdog.sh"; then
+			kill -9 "$_sr_other" 2>/dev/null && _sr_residue=$(( _sr_residue + 1 ))
+		fi
+	done
+	rm -f "$PC_WATCHER_PID" "$PC_PID" "$PC_WAKE_FIFO" 2>/dev/null
+	SR_RESIDUE=$_sr_residue
+	return 0
+}
+
+pc_start_runtime() {
+	pc_load_config
+	if [ "$ENABLED" != "1" ]; then
+		return 3
+	fi
+	_sr_pid=$(pc_pid_from_file "$PC_PID")
+	if [ -n "$_sr_pid" ] && pc_pid_is_watchdog "$_sr_pid"; then
+		return 0
+	fi
+	rm -f "$PC_PID" "$PC_WATCHER_PID" "$PC_WAKE_FIFO" 2>/dev/null
+	mkfifo "$PC_WAKE_FIFO" 2>/dev/null
+	_sr_sh=${SENTINEL_SH:-/system/bin/sh}
+	[ -x "$_sr_sh" ] || _sr_sh=sh
+	# setsid gives the watchdog its own session/process group, so a reload can
+	# tear down the complete tree without ever touching the manager process.
+	if command -v setsid >/dev/null 2>&1; then
+		setsid "$_sr_sh" "$MODDIR/bin/watchdog.sh" >> "$PC_DAEMON_LOG" 2>&1 < /dev/null &
+	else
+		("$_sr_sh" "$MODDIR/bin/watchdog.sh" >> "$PC_DAEMON_LOG" 2>&1 < /dev/null &)
+	fi
+	_sr_i=0
+	while [ "$_sr_i" -lt 80 ]; do
+		_sr_new=$(pc_pid_from_file "$PC_PID")
+		if [ -n "$_sr_new" ] && pc_pid_is_watchdog "$_sr_new"; then
+			return 0
+		fi
+		sleep 0.05
+		_sr_i=$(( _sr_i + 1 ))
+	done
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# JSON backup (all user supplied fields are validated; no escaping library)
+# ---------------------------------------------------------------------------
+
+pc_write_backup() {
+	_wb_prefix=${1:-manual}
+	_wb_ts=$(date '+%Y%m%d-%H%M%S')
+	_wb_name="powerclean-${_wb_prefix}-${_wb_ts}.json"
+	_wb_path="$PC_BACKUP_DIR/$_wb_name"
+	_wb_iso=$(date '+%Y-%m-%dT%H:%M:%S%z')
+	pc_load_config
+	{
+		printf '{\n'
+		printf '  "schema": 1,\n'
+		printf '  "id": "process_sentinel",\n'
+		printf '  "name": "进程哨兵",\n'
+		printf '  "version": "%s",\n' "$PC_VERSION"
+		printf '  "exportedAt": "%s",\n' "$_wb_iso"
+		printf '  "config": {\n'
+		printf '    "enabled": %s,\n' "$([ "$ENABLED" = 1 ] && printf true || printf false)"
+		printf '    "mode": "%s",\n' "$MODE"
+		printf '    "cleanMain": %s,\n' "$([ "$CLEAN_MAIN" = 1 ] && printf true || printf false)"
+		printf '    "cleanChild": %s\n' "$([ "$CLEAN_CHILD" = 1 ] && printf true || printf false)"
+		printf '  },\n'
+		printf '  "rules": [\n'
+		_wb_first=1
+		if [ -r "$PC_RULES" ]; then
+			while IFS='	' read -r _wb_id _wb_en _wb_mode _wb_rule || [ -n "$_wb_id" ]; do
+				[ -n "$_wb_id" ] || continue
+				case "$_wb_id" in \#*) continue ;; esac
+				if [ "$_wb_first" = "1" ]; then _wb_first=0; else printf ',\n'; fi
+				printf '    {"id":"%s","enabled":%s,"mode":"%s","name":"%s"}' \
+					"$_wb_id" "$([ "$_wb_en" = 1 ] && printf true || printf false)" "$_wb_mode" "$_wb_rule"
+			done < "$PC_RULES"
+		fi
+		printf '\n  ],\n'
+		printf '  "apps": [\n'
+		_wb_first=1
+		if [ -r "$PC_APPS" ]; then
+			while IFS='	' read -r _wb_pkg _wb_main _wb_child || [ -n "$_wb_pkg" ]; do
+				[ -n "$_wb_pkg" ] || continue
+				case "$_wb_pkg" in \#*) continue ;; esac
+				if [ "$_wb_first" = "1" ]; then _wb_first=0; else printf ',\n'; fi
+				printf '    {"package":"%s","main":%s,"child":%s}' \
+					"$_wb_pkg" "$([ "$_wb_main" = 1 ] && printf true || printf false)" "$([ "$_wb_child" = 1 ] && printf true || printf false)"
+			done < "$PC_APPS"
+		fi
+		printf '\n  ]\n}\n'
+	} > "$_wb_path" 2>/dev/null || return 1
+	chmod 0600 "$_wb_path" 2>/dev/null
+	WB_PATH=$_wb_path
+	WB_SDCARD=""
+	if [ -n "$PC_SDCARD_DIR" ]; then
+		mkdir -p "$PC_SDCARD_DIR" 2>/dev/null
+		if cp "$_wb_path" "$PC_SDCARD_DIR/$_wb_name" 2>/dev/null; then
+			WB_SDCARD="$PC_SDCARD_DIR/$_wb_name"
+		fi
+	fi
+	return 0
+}
