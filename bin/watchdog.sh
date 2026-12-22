@@ -88,12 +88,27 @@ for _rp in "$PC_PROC_ROOT"/[0-9]*; do
 	fi
 done
 
+sync_last_poll_cs() {
+	pc_now_cs
+	if [ "${_last_poll:-0}" -le 0 ]; then
+		_last_poll_cs=0
+		return 0
+	fi
+	_sync_now=$(date +%s)
+	_sync_elapsed=$(( _sync_now - _last_poll ))
+	[ "$_sync_elapsed" -lt 0 ] && _sync_elapsed=0
+	_last_poll_cs=$(( NOW_CS - _sync_elapsed * 100 ))
+	[ "$_last_poll_cs" -lt 0 ] && _last_poll_cs=0
+	return 0
+}
+
 echo "$$" > "$PC_PID"
 _boot_stamp=$(date '+%Y-%m-%d %H:%M:%S')
 _now=$(date +%s)
 pc_load_config
 if pc_screen_on; then _boot_screen=on; _boot_phase=active; else _boot_screen=off; _boot_phase=sleep; fi
 _last_poll=0
+_last_poll_cs=0
 
 if pc_lock_acquire; then
 	pc_load_state
@@ -102,6 +117,7 @@ if pc_lock_acquire; then
 	S_SCREEN=$_boot_screen
 	S_PHASE=$_boot_phase
 	_last_poll=$S_LAST_POLL
+	sync_last_poll_cs
 	pc_save_state
 	pc_lock_release
 else
@@ -164,6 +180,7 @@ run_auto_pass() {
 	pc_save_state
 	pc_lock_release
 	_last_poll=$PL_PASS_START
+	_last_poll_cs=$PL_PASS_START_CS
 	_rotate_count=$(( _rotate_count + 1 ))
 	if [ $(( _rotate_count % 64 )) -eq 0 ]; then
 		pc_rotate_logs
@@ -231,37 +248,58 @@ while :; do
 			if pc_lock_acquire; then
 				pc_load_state
 				_last_poll=$S_LAST_POLL
+				sync_last_poll_cs
 				pc_lock_release
 			fi
 		fi
-		# Wait one iteration if the interval is fresh. Config is re-read so a
-		# mode change takes effect without a restart.
+		# Sub-second aware loop. Config is re-read so a mode change takes
+		# effect without a restart; screen probing is kept on its own slower
+		# cadence so 10 Hz custom polling does not fork getprop every loop.
+		pc_now_cs
+		_screen_tick_cs=$(( _screen_tick * 100 ))
+		_screen_check_cs=$(( NOW_CS + _screen_tick_cs ))
 		while :; do
 			pc_load_config
 			[ "$ENABLED" = "1" ] || break
-			if ! pc_screen_on; then
-				break
+			pc_now_cs
+			_now_cs=$NOW_CS
+			if [ "$_now_cs" -ge "$_screen_check_cs" ]; then
+				if ! pc_screen_on; then
+					break
+				fi
+				_screen_check_cs=$(( _now_cs + _screen_tick_cs ))
 			fi
-			_now=$(date +%s)
-			_interval=$(pc_mode_interval)
-			_due=$(( _last_poll + _interval ))
-			if [ "$_last_poll" -le 0 ] || [ "$_now" -ge "$_due" ]; then
+			_interval_ms=$(pc_mode_interval_ms)
+			_interval_cs=$(( _interval_ms / 10 ))
+			[ "$_interval_cs" -lt 1 ] && _interval_cs=1
+			_due_cs=$(( _last_poll_cs + _interval_cs ))
+			if [ "$_last_poll_cs" -le 0 ] || [ "$_now_cs" -ge "$_due_cs" ]; then
 				if run_auto_pass; then
 					_last_poll=$PL_PASS_START
+					_last_poll_cs=$PL_PASS_START_CS
+				else
+					# Avoid a tight retry loop if a WebUI/manual command holds
+					# the state lock for a while.
+					_last_poll_cs=$(( _now_cs - _interval_cs + 100 ))
 				fi
 				continue
 			fi
-			_remain=$(( _due - _now ))
-			# No event watcher while awake: use a cheap timeout read to
-			# re-check the (backlight-based) screen state every few seconds.
-			_sleep_for=$_remain
-			[ "$_sleep_for" -gt "$_screen_tick" ] && _sleep_for=$_screen_tick
-			[ "$_sleep_for" -lt 1 ] && _sleep_for=1
-				if [ "$_fifo_fd_open" = "1" ]; then
-					IFS= read -r -t "$_sleep_for" _wake_byte <&9 2>/dev/null
-				else
-					sleep "$_sleep_for"
-				fi
+			_remain_cs=$(( _due_cs - _now_cs ))
+			_screen_remain_cs=$(( _screen_check_cs - _now_cs ))
+			_sleep_cs=$_remain_cs
+			[ "$_sleep_cs" -gt "$_screen_remain_cs" ] && _sleep_cs=$_screen_remain_cs
+			[ "$_sleep_cs" -lt 1 ] && _sleep_cs=1
+			_sleep_sec=$(( _sleep_cs / 100 ))
+			_sleep_frac=$(( _sleep_cs % 100 ))
+			case "$_sleep_frac" in [0-9]) _sleep_frac="0${_sleep_frac}" ;; esac
+			_sleep_for="${_sleep_sec}.${_sleep_frac}"
+			# No event watcher while awake: use the builtin timeout read on the
+			# wake FIFO to avoid spawning sleep on every loop.
+			if [ "$_fifo_fd_open" = "1" ]; then
+				IFS= read -r -t "$_sleep_for" _wake_byte <&9 2>/dev/null
+			else
+				sleep "$_sleep_for"
+			fi
 		done
 		# Screen went off or the module was disabled. Loop to decide.
 		continue

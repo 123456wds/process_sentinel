@@ -20,7 +20,8 @@ init
 
 ### 亮屏
 
-- 省电模式：每 10 秒一轮；均衡模式：每 3 秒一轮。两个值都是亮屏秒级轮询；如需进一步调整，可修改模块的轮询常量后重新打包。
+- 省电模式每 10 秒一轮，均衡模式每 3 秒一轮；自定义模式用滑条在 0.1–1.0 秒之间调整（每秒 10 次到每秒 1 次），配置字段为 `CUSTOM_MS`。
+- 看门狗用 `/proc/uptime` 的厘秒时间统一调度（`pc_now_cs`）；自定义模式最低 0.1 秒，省电/均衡仍使用原有 10 秒/3 秒间隔。状态锁忙时单轮清理失败会退避 1 秒，避免高频空转。
 - 亮屏时只有一个看门狗进程，通过 FIFO 的定时读取（可读背光节点时每 5 秒，否则每 30 秒）重新确认屏幕状态；设备本来就处于唤醒状态，这次检查只是 `getprop` 或一次文件读取。
 - 检测到屏幕关闭后才启动 `inotifyd`；因此亮屏使用期间不会因自适应亮度写入而反复唤醒 shell 回调。
 
@@ -41,7 +42,7 @@ init
 
 ### 可测量项
 
-`pcctl status` 提供 `running`、`pid`、`daemon_rss_kb`、`daemon_cpu_ticks`、`phase`、`screen`、`today_*` 和 `test_procs`（仍存活且登记匹配的测试进程数）。自检页直接显示这些值。`daemon_cpu_ticks` 单位为 1/100 秒（Android 常见的 `USER_HZ=100`）。
+`pcctl status` 提供 `running`、`pid`、`daemon_rss_kb`、`daemon_cpu_ticks`、`phase`、`screen`、`today_*`、`custom_ms` 和 `test_procs`（仍存活且登记匹配的测试进程数）。自定义模式的 `poll_interval` 是小数秒（如 `0.5`）。自检页直接显示这些值。`daemon_cpu_ticks` 单位为 1/100 秒（Android 常见的 `USER_HZ=100`）。
 
 本地模拟测试中看门狗常驻约 2 MB RSS；这是开发容器中的结果，不是对真实手机续航的承诺。真机测量与验收步骤见 [`docs/VERIFICATION.md`](VERIFICATION.md)。
 
@@ -59,7 +60,7 @@ init
 - `pcctl status`：约 **200 ms → 20 ms** 每次。
 - `pcctl processes all`：约 **80 ms → 14 ms** 每次；应用页的 `processes apps` 在进程数多时更省。
 - 在上述 v1.1.1 基线（亮屏 180/45 秒轮询）下空闲 40 秒：看门狗累计 CPU 约 **0.04 秒**（约单核 0.1%）；亮屏时总常驻脚本由“看门狗 + inotifyd”变为只有看门狗，约 **4.5 MB → 2.2–2.7 MB**。息屏时才会增加约 1.9 MB 的事件监听进程（不同系统的 inotifyd 实现会有差异）。
-- **自 v1.2.0 改为亮屏 10/3 秒轮询后，自动清理扫描的频率大幅提高，CPU 会明显高于上述基线**；上面的内存与单次命令耗时结论仍成立，但不能再把 v1.1.1 的空闲 CPU 数值当作当前版本的亮屏功耗。
+- **自 v1.2.0 改为亮屏 10/3 秒轮询、v1.3.2 又加入最低 0.1 秒的自定义模式后，自动清理扫描的频率可大幅提高，CPU 会明显高于上述基线**；上面的内存与单次命令耗时结论仍成立，但不能再把 v1.1.1 的空闲 CPU 数值当作当前版本的亮屏功耗。自定义模式尤其不应作为默认日常模式。
 
 看门狗的常驻内存主体是 mksh 解释器本身（本地约 2 MB 下限）。在不引入原生二进制的前提下，已经通过“亮屏只留一个进程、事件监听按需启动”降低了总内存；若需要进一步压到 1 MB 以下，需要改成原生实现。
 
@@ -67,7 +68,7 @@ init
 
 以下对象不会被清理：
 
-- UID 0 的任何进程（**唯一例外**：应用页“创建测试进程”登记、且 PID、`/proc` 启动时间和进程名都与 `state/test-procs.tsv` 匹配的测试进程）；
+- UID 0 的任何进程（**唯一例外**：“测试”页“创建测试进程”登记、且 PID、`/proc` 启动时间和进程名都与 `state/test-procs.tsv` 匹配的测试进程）；
 - 进程名以 `/` 开头的进程（系统原生 daemon、shell、模块脚本等）；
 - 关键系统进程（`init`、`zygote`、`system_server`、`servicemanager`、`surfaceflinger`、`media*`、`netd`、`vold`、`installd`、`logd` 等）；
 - 受保护应用及其进程名，例如 `android`、`com.android.systemui`、`com.android.phone`、`com.android.settings`、网络栈、蓝牙/NFC、输入法、`com.google.android.gms`、厂商桌面/安全中心/电源管理，以及 Magisk、KernelSU、APatch、KSUWebUIStandalone、MMRL/WebUI X 等管理器。
@@ -85,9 +86,11 @@ init
 ENABLED=1
 MODE=saver
 CONFIG_VERSION=2
+CUSTOM_MS=500
 ```
 
-- `MODE`：`saver` 或 `balanced`。
+- `MODE`：`saver`、`balanced` 或 `custom`。
+- `CUSTOM_MS`：自定义亮屏轮询间隔，100–1000 毫秒且为 100 的倍数（默认 500）。仅 `MODE=custom` 时生效，缺失时按 500 处理。
 - `CONFIG_VERSION=2`：v1.1.0 格式；不再包含全局主/子进程开关。
 - 升级时会自动把 v1.0.0 的旧全局排除写入已选应用的独立范围。
 
@@ -129,9 +132,9 @@ com.example.app	1	0	0
   "schema": 1,
   "id": "process_sentinel",
   "name": "进程哨兵",
-  "version": "1.2.0",
+  "version": "1.3.2",
   "exportedAt": "2026-12-21T20:00:00+0800",
-  "config": { "enabled": true, "mode": "saver" },
+  "config": { "enabled": true, "mode": "custom", "custom_ms": 500 },
   "rules": [{ "id": "r001", "enabled": true, "mode": "exact", "name": "com.miui.analytics", "main": true, "child": true }],
   "apps": [{ "package": "com.example.app", "main": true, "child": false, "enabled": false }]
 }
@@ -143,7 +146,7 @@ WebUI 的所有操作都经过模块内的 `bin/pcctl`；也可以从 root shell
 
 | 命令 | 作用 |
 | --- | --- |
-| `pcctl status` | 输出 `key=value` 状态（WebUI 每 3 秒读取） |
+| `pcctl status` | 输出 `key=value` 状态（WebUI 每 1 秒读取） |
 | `pcctl processes [all\|apps]` | 扫描当前进程，输出 `pid, uid, isMain, name, protected`；`apps` 是应用页的轻量包名过滤 |
 | `pcctl apps` | 输出 `installed` 和 `selected` 行，供 WebUI 合并 |
 | `pcctl rules` | 输出六列规则 TSV |
@@ -156,7 +159,8 @@ WebUI 的所有操作都经过模块内的 `bin/pcctl`；也可以从 root shell
 | `pcctl app-enable <pkg> <0\|1>` | 暂停/启用已有应用规则，保留主/子范围 |
 | `pcctl test-proc add <base> [main] [child]` | 创建测试主进程/子进程（`base` 与 `base:child`），默认两者都建；15 分钟有效 |
 | `pcctl test-proc stop` | 结束并清理已登记的测试进程及登记文件 |
-| `pcctl set enabled\|mode <value>` | 总开关、模式 |
+| `pcctl set enabled\|mode <value>` | 总开关、模式（`saver` / `balanced` / `custom`） |
+| `pcctl set custom-ms <100–1000>` | 设置自定义轮询毫秒数，并切换到自定义模式；数值必须为 100 的倍数 |
 | `pcctl start` / `stop` / `reload` | 启动、停止、热重载看门狗 |
 | `pcctl clean-now` | 按全部规则主动清理一次 |
 | `pcctl clean-apps` | 按已启用的应用规则和各自范围清理一次；暂停的规则跳过 |
@@ -219,8 +223,8 @@ process_sentinel/
 - 卡片和按钮圆角 16dp（源码 `CardDefaults.CornerRadius`、`ButtonDefaults.CornerRadius`）；Switch 使用 50×30dp 轨道、24dp 滑块；底栏为 58px 高度，选中项加粗，未选中降透明度。
 - 文本层级采用 Miuix 的标题/正文/脚注比例：页面大标题 32px、卡片标题 18–21px、正文 14–16px、辅助文字 11–13px，数字使用等宽显示避免跳动。
 - 图标为内联 SVG 线条图标；不加载图标字体或远程资源。字体栈优先 `MiSans`，随后是系统中文无衬线字体。
-- 启用 `prefers-color-scheme`，无单独的“换肤”风格。
-- v1.1.x 起的“添加规则”区域使用更大的 58px 输入框、明确标签与提示、匹配方式分段控件、主/子进程两项独立开关和通栏主按钮；v1.2.0 又给应用规则行加上 Miuix 风格开关，并让进程规则的范围标签可点击修改；v1.3.0 的测试进程卡片复用输入框、范围胶囊和主/次按钮。
+- 默认跟随 `prefers-color-scheme`；v1.3.2 起顶栏月亮/太阳按钮可手动切换浅色/深色，设置保存在 localStorage 的 `process_sentinel_theme`，通过 `html[data-theme]` 覆盖主题变量。
+- v1.1.x 起的“添加规则”区域使用更大的 58px 输入框、明确标签与提示、匹配方式分段控件、主/子进程两项独立开关和通栏主按钮；v1.2.0 又给应用规则行加上 Miuix 风格开关，并让进程规则的范围标签可点击修改；v1.3.0 的测试进程卡片复用输入框、范围胶囊和主/次按钮；v1.3.2 将应用规则开关移到规则页、测试进程移到独立底栏“测试”页，并新增模式滑条和顶栏外观按钮。
 
 ## 本地测试
 
@@ -229,9 +233,9 @@ process_sentinel/
 bash tests/test_backend.sh
 ```
 
-当前结果：**140 passed, 0 failed**。覆盖默认行为、任意规则名与逐条主/子范围、应用独立范围与开关、旧三列应用兼容、运行中修改进程规则范围、PID/UID、受保护对象、总开关、测试进程创建/命名/清理/停止/TTL、UID 0 测试进程登记例外与同名校验、备份 JSON、日志导出、规则清空、旧配置迁移、跨日、日志轮转、亮屏单进程/息屏事件监听生命周期、热重载进程组清理、应用页进程过滤、PTY fd 继承安全和脉冲预算截断。
+当前结果：**152 passed, 0 failed**。覆盖默认行为、任意规则名与逐条主/子范围、应用独立范围与开关、旧三列应用兼容、运行中修改进程规则范围、PID/UID、受保护对象、总开关、测试进程创建/命名/清理/停止/TTL、UID 0 测试进程登记例外与同名校验、自定义 0.1–1.0 秒轮询及实际 0.2 秒节奏、备份 JSON、日志导出、规则清空、旧配置迁移、跨日、日志轮转、亮屏单进程/息屏事件监听生命周期、热重载进程组清理、应用页进程过滤、PTY fd 继承安全和脉冲预算截断。
 
-脚本测试使用隔离的临时目录、伪 `/proc`、伪 `getprop/pm/inotifyd`，通过 `SENTINEL_SH` 等环境变量覆盖测试参数；生产默认值为亮屏 10 秒（深度省电）/ 3 秒（均衡高效）、息屏 1800 秒、脉冲预算 5 秒。
+脚本测试使用隔离的临时目录、伪 `/proc`、伪 `getprop/pm/inotifyd`，通过 `SENTINEL_SH` 等环境变量覆盖测试参数；生产默认值为亮屏 10 秒（深度省电）/ 3 秒（均衡高效）/ 0.1–1.0 秒（自定义，默认 0.5 秒）、息屏 1800 秒、脉冲预算 5 秒。
 
 WebUI 本地预览：
 

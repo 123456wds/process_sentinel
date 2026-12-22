@@ -4,11 +4,13 @@
 
 	var PCTL = '/data/adb/modules/process_sentinel/bin/pcctl';
 	var PAGE_SIZE = 40;
-	var MOCK_KEY = 'process_sentinel_mock_v6';
+	var MOCK_KEY = 'process_sentinel_mock_v7';
 	var LABEL_CACHE_KEY = 'process_sentinel_labels_v1';
-	var MODULE_VERSION = '1.3.1';
+	var THEME_KEY = 'process_sentinel_theme';
+	var MODULE_VERSION = '1.3.2';
 	var POLL_SAVER = 10;
 	var POLL_BALANCED = 3;
+	var STATUS_REFRESH_MS = 1000;
 	var MODULE_AUTHOR = 'Fu＆DSH';
 
 	var $ = function (sel, root) { return (root || document).querySelector(sel); };
@@ -45,6 +47,52 @@
 	function toInt(value, fallback) {
 		var n = Number(value);
 		return Number.isFinite(n) ? Math.floor(n) : (fallback || 0);
+	}
+
+	function toNum(value, fallback) {
+		var n = Number(value);
+		return Number.isFinite(n) ? n : (fallback || 0);
+	}
+
+	function fmtPollSeconds(seconds) {
+		var n = toNum(seconds, POLL_SAVER);
+		if (Math.abs(n - Math.round(n)) < 0.001) return String(Math.round(n));
+		return String(Math.round(n * 100) / 100).replace(/0+$/, '').replace(/\.$/, '');
+	}
+
+	function pollRateFromMs(ms) {
+		var value = Math.max(100, toNum(ms, 500));
+		var rate = 1000 / value;
+		if (Math.abs(rate - Math.round(rate)) < 0.05) return String(Math.round(rate));
+		return String(Math.round(rate * 10) / 10).replace(/\.0$/, '');
+	}
+
+	function currentEffectiveTheme() {
+		var forced = document.documentElement.getAttribute('data-theme');
+		if (forced === 'light' || forced === 'dark') return forced;
+		try {
+			return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+		} catch (e) {
+			return 'light';
+		}
+	}
+
+	function syncThemeButton() {
+		var btn = $('#btnTheme');
+		if (!btn) return;
+		var dark = currentEffectiveTheme() === 'dark';
+		var use = btn.querySelector('use');
+		if (use) use.setAttribute('href', dark ? '#i-sun' : '#i-moon');
+		btn.setAttribute('aria-label', dark ? '切换到浅色主题' : '切换到深色主题');
+		btn.title = dark ? '切换到浅色主题' : '切换到深色主题';
+	}
+
+	function toggleTheme() {
+		var next = currentEffectiveTheme() === 'dark' ? 'light' : 'dark';
+		document.documentElement.setAttribute('data-theme', next);
+		try { window.localStorage.setItem(THEME_KEY, next); } catch (e) {}
+		syncThemeButton();
+		toast(next === 'dark' ? '已切换到深色模式' : '已切换到浅色模式');
 	}
 
 	function pad2(n) { return (n < 10 ? '0' : '') + n; }
@@ -107,7 +155,7 @@
 		'manual-app': '手动 · 应用', pid: 'PID', watcher: '看门狗', config: '配置', guard: '预算保护'
 	};
 
-	var MODE_LABEL = { saver: '深度省电', balanced: '均衡高效' };
+	var MODE_LABEL = { saver: '深度省电', balanced: '均衡高效', custom: '自定义' };
 	var PHASE_LABEL = { active: '亮屏轮询', sleep: '息屏休眠', pulse: '脉冲清理', idle: '已停止' };
 
 	var ERROR_TEXT = {
@@ -134,6 +182,7 @@
 		'clear-failed': '清空规则失败，请检查数据目录权限',
 		'invalid-main': '主进程范围参数不正确',
 		'invalid-child': '子进程范围参数不正确',
+		'invalid-custom-ms': '自定义轮询间隔必须在 0.1 到 1.0 秒之间',
 		'reset-failed': '还原默认规则失败',
 		'data-init-failed': '无法创建模块数据目录',
 		'bridge-timeout': 'root 服务响应超时，请稍后重试',
@@ -239,7 +288,7 @@
 			var prior = now - 420;
 			var priorStamp = stamp(prior);
 			return {
-				v: 6,
+				v: 7,
 				enabled: true,
 				mode: 'saver',
 				running: true,
@@ -248,6 +297,7 @@
 				phase: 'active',
 				screen: 'on',
 				testProcs: 0,
+				customMs: 500,
 				today: todayStr(),
 				todayKills: 23,
 				todayFreed: 496128,
@@ -288,7 +338,7 @@
 				var raw = window.localStorage.getItem(MOCK_KEY);
 				if (raw) {
 					var parsed = JSON.parse(raw);
-					if (parsed && parsed.v === 6) return parsed;
+					if (parsed && parsed.v === 7) return parsed;
 				}
 			} catch (e) { /* file:// storage may be blocked by host */ }
 			var fresh = seed();
@@ -413,11 +463,12 @@
 			if (data.today !== todayStr()) {
 				data.today = todayStr(); data.todayKills = 0; data.todayFreed = 0; data.todayPasses = 0;
 			}
-			var interval = data.mode === 'balanced' ? POLL_BALANCED : POLL_SAVER;
+			var customMs = toInt(data.customMs, 500);
+			var interval = data.mode === 'balanced' ? POLL_BALANCED : (data.mode === 'custom' ? fmtPollSeconds(customMs / 1000) : POLL_SAVER);
 			var appTotal = Object.keys(data.apps).length;
 			var appEnabled = Object.keys(data.apps).filter(function (pkg) { return data.apps[pkg].enabled !== false; }).length;
 			return [
-				'version=' + MODULE_VERSION, 'enabled=' + (data.enabled ? 1 : 0), 'mode=' + data.mode, 'poll_interval=' + interval,
+				'version=' + MODULE_VERSION, 'enabled=' + (data.enabled ? 1 : 0), 'mode=' + data.mode, 'poll_interval=' + interval, 'custom_ms=' + customMs,
 				'off_interval=1800', 'pulse_seconds=5', 'running=' + (data.running ? 1 : 0), 'pid=' + (data.running ? data.pid : ''),
 				'watcher=' + (data.running && data.enabled && data.screen === 'off' ? 1 : 0), 'screen=' + (data.screen || 'on'), 'phase=' + (data.phase || 'idle'),
 				'runtime_sec=' + (data.running ? Math.max(0, now - data.started_at) : 0), 'started_at=' + data.started_at,
@@ -567,8 +618,15 @@
 					else if (!data.running) { data.running = true; data.pid = newPid(); data.started_at = now; data.phase = 'active'; data.screen = 'on'; }
 					addDetail(ts, 'config', 'MASTER enabled=' + val);
 				} else if (key === 'mode') {
-					if (val !== 'saver' && val !== 'balanced') return err('invalid-mode');
-					data.mode = val; addDetail(ts, 'config', 'MODE mode=' + val + ' interval=' + (val === 'balanced' ? POLL_BALANCED : POLL_SAVER));
+					if (val !== 'saver' && val !== 'balanced' && val !== 'custom') return err('invalid-mode');
+					data.mode = val;
+					var modeMs = toInt(data.customMs, 500);
+					addDetail(ts, 'config', 'MODE mode=' + val + ' interval=' + (val === 'custom' ? fmtPollSeconds(modeMs / 1000) : (val === 'balanced' ? POLL_BALANCED : POLL_SAVER)));
+				} else if (key === 'custom-ms') {
+					var cms = toInt(val, 0);
+					if (cms < 100 || cms > 1000 || cms % 100 !== 0) return err('invalid-custom-ms');
+					data.customMs = cms; data.mode = 'custom';
+					addDetail(ts, 'config', 'CUSTOM poll_ms=' + cms + ' mode=custom');
 				} else return err('invalid-key');
 				save(); return ok(['ok=1', key + '=' + val, 'running=' + (data.running ? 1 : 0), 'pid=' + (data.running ? data.pid : '')]);
 			}
@@ -767,6 +825,7 @@
 		appFilter: 'all',
 		appQuery: '',
 		appLimit: PAGE_SIZE,
+		pickAppQuery: '',
 		logTab: 'detail',
 		logs: { detail: [], simple: [], cleaned: [] },
 		logsLoaded: { detail: false, simple: false, cleaned: false },
@@ -780,6 +839,8 @@
 		pendingApps: {},
 		pendingRule: {},
 		pendingMode: false,
+		customDragging: false,
+		customDeferred: null,
 		fetch: { status: false, apps: false, processes: false, rules: false, logs: false, labels: false },
 		toastTimer: null,
 		searchTimer: null,
@@ -789,7 +850,7 @@
 
 	try {
 		var savedPage = window.localStorage.getItem('process_sentinel_page');
-		if (savedPage === 'apps' || savedPage === 'rules' || savedPage === 'logs') S.page = savedPage;
+		if (savedPage === 'apps' || savedPage === 'rules' || savedPage === 'test' || savedPage === 'logs') S.page = savedPage;
 	} catch (e) { /* ignore storage restrictions */ }
 	try {
 		var cachedLabels = JSON.parse(window.localStorage.getItem(LABEL_CACHE_KEY) || '{}');
@@ -818,8 +879,11 @@
 		S.status = st;
 		var enabled = st.enabled === '1';
 		var running = st.running === '1';
-		var mode = st.mode === 'balanced' ? 'balanced' : 'saver';
-		var interval = toInt(st.poll_interval, mode === 'balanced' ? POLL_BALANCED : POLL_SAVER);
+		var mode = (st.mode === 'balanced' || st.mode === 'custom') ? st.mode : 'saver';
+		var customMs = toInt(st.custom_ms, 500);
+		if (customMs < 100 || customMs > 1000 || customMs % 100 !== 0) customMs = 500;
+		var interval = toNum(st.poll_interval, mode === 'balanced' ? POLL_BALANCED : (mode === 'custom' ? customMs / 1000 : POLL_SAVER));
+		if (!(interval > 0)) interval = mode === 'balanced' ? POLL_BALANCED : (mode === 'custom' ? customMs / 1000 : POLL_SAVER);
 		var offInterval = toInt(st.off_interval, 1800);
 		var pulse = toInt(st.pulse_seconds, 5);
 		var screen = st.screen || 'unknown';
@@ -843,7 +907,8 @@
 
 		var masterSub = '自动清理已暂停，手动清理仍可用';
 		if (enabled && running) {
-			masterSub = 'PID ' + (st.pid || '—') + ' · ' + (MODE_LABEL[mode] || mode) + ' · ' + interval + ' 秒轮询';
+			masterSub = 'PID ' + (st.pid || '—') + ' · ' + (MODE_LABEL[mode] || mode) + ' · ' +
+				(mode === 'custom' ? '每 ' : '') + fmtPollSeconds(interval) + ' 秒轮询';
 		} else if (enabled) {
 			masterSub = '总开关已开启，等待看门狗启动';
 		}
@@ -852,8 +917,16 @@
 		$$('#modeSegment .mode-btn').forEach(function (btn) {
 			btn.setAttribute('aria-pressed', btn.getAttribute('data-mode') === mode ? 'true' : 'false');
 		});
-		setText('saverHint', '亮屏每 ' + (mode === 'saver' ? interval : POLL_SAVER) + ' 秒');
-		setText('balancedHint', '亮屏每 ' + (mode === 'balanced' ? interval : POLL_BALANCED) + ' 秒');
+		setText('saverHint', '亮屏每 ' + POLL_SAVER + ' 秒');
+		setText('balancedHint', '亮屏每 ' + POLL_BALANCED + ' 秒');
+		var customPanel = $('#customPollPanel');
+		if (customPanel) customPanel.hidden = mode !== 'custom';
+		var customSlider = $('#customPollRange');
+		if (!S.customDragging) {
+			setText('customHint', '亮屏每 ' + fmtPollSeconds(customMs / 1000) + ' 秒');
+			if (customSlider) customSlider.value = String(Math.round(customMs / 100));
+			setText('customPollValue', '每 ' + fmtPollSeconds(customMs / 1000) + ' 秒 · 约每秒 ' + pollRateFromMs(customMs) + ' 次');
+		}
 		var offMinutes = offInterval >= 60 ? Math.round(offInterval / 60) : offInterval;
 		var offUnit = offInterval >= 60 ? ' 分钟' : ' 秒';
 		setText('scheduleText', (screen === 'off' && running ? '当前息屏休眠 · ' : '息屏休眠 · ') +
@@ -875,7 +948,7 @@
 		setText('metricRulesTotal', '/ ' + rulesTotal);
 		setText('metricRulesSub', '已启用 / 全部');
 		setText('metricRuntimeSub', running ? 'PID ' + (st.pid || '—') : (enabled ? '看门狗待启动' : '总开关已关闭'));
-		setText('selfcheckUpdated', '最近同步 ' + fmtClock(S.statusAt / 1000) + ' · 每 3 秒自动刷新');
+		setText('selfcheckUpdated', '最近同步 ' + fmtClock(S.statusAt / 1000) + ' · 每 1 秒自动刷新');
 
 		var res = '看门狗未运行 · 等待启动';
 		if (running) {
@@ -904,6 +977,9 @@
 			S.statusAt = Date.now();
 			S.connected = true;
 			applyStatus(parseKV(text));
+			if (S.sheet && S.sheet.type === 'selfcheck' && S.ready && !S.selfcheck.loading && S.doctor) {
+				renderSheet(true);
+			}
 		}).catch(function (e) {
 			S.connected = false;
 			if (S.native) setLiveChip('连接异常', 'warn');
@@ -1080,6 +1156,7 @@
 			applyProcessesText(res[1]);
 			renderAppList();
 			renderRuleApps();
+			if (S.sheet && S.sheet.type === 'appPicker') renderSheet(true);
 			ensureLabelsForVisible(160);
 		}).catch(function (e) {
 			if (showErrors) toastError(e);
@@ -1266,15 +1343,10 @@
 				}
 				if (app.type === 'missing') tags += '<span class="tag">未安装</span>';
 				if (lockedReal) tags += '<span class="tag lock">' + ic('lock') + '系统保护</span>';
-				var ruleOn = app.selected && app.flags.enabled;
-				var switchDisabled = lockedReal || !!S.pendingApps[app.pkg];
 				var img = S.native && S.canIcons ? '<img src="ksu://icon/' + encodeURIComponent(app.pkg) + '" alt="" loading="lazy">' : '';
 				var hue = hashHue(app.pkg);
 				var letter = (app.label.replace(/\s+/g, '').charAt(0) || app.pkg.charAt(0) || '?').toUpperCase();
 				html += '<div class="app-row' + (app.selected ? ' selected' : '') + (app.selected && !app.flags.enabled ? ' paused' : '') + (lockedReal ? ' locked' : '') + '" data-pkg="' + esc(app.pkg) + '">' +
-					'<label class="switch app-rule-switch" aria-label="' + esc('启用应用规则 ' + app.label) + '">' +
-					'<input type="checkbox" data-app-enabled="' + esc(app.pkg) + '"' + (ruleOn ? ' checked' : '') + (switchDisabled ? ' disabled' : '') + '>' +
-					'<span class="switch-track"><span class="switch-thumb"></span></span></label>' +
 					'<span class="app-icon" style="--icon-bg:hsl(' + hue + ' 72% 93%);--icon-fg:hsl(' + hue + ' 42% 34%)" aria-hidden="true"><span>' + esc(letter) + '</span>' + img + '</span>' +
 					'<button type="button" class="app-main" data-action="open-app">' +
 					'<span class="app-title">' + esc(app.label) + '</span>' +
@@ -1310,8 +1382,10 @@
 		var box = $('#ruleApps');
 		if (!box) return;
 		var pkgs = Array.from(S.selected.keys());
+		var enabled = enabledAppRules();
+		setText('appRulesSummary', '启用 ' + enabled + ' / 共 ' + pkgs.length + ' 条应用规则');
 		if (!pkgs.length) {
-			box.innerHTML = emptyHtml('apps', '还没有应用规则', '到应用页打开应用规则的开关，它们会按选定的主/子进程范围自动清理。');
+			box.innerHTML = emptyHtml('apps', '还没有应用规则', '点右上角“添加应用规则”选择应用；开关和范围都会立即保存。');
 			return;
 		}
 		pkgs.sort(function (a, b) { return collator.compare(appLabel(a), appLabel(b)) || a.localeCompare(b); });
@@ -1321,11 +1395,19 @@
 			var flags = S.selected.get(pkg);
 			var eff = effectiveMode(pkg);
 			var meta = appLabel(pkg);
-			html += '<div class="rule-app">' +
+			var pending = !!S.pendingApps[pkg];
+			html += '<div class="rule-app" data-pkg="' + esc(pkg) + '">' +
 				appIconHtml({ pkg: pkg, label: meta }, 'small') +
-				'<div class="rule-app-main"><div class="rule-app-name">' + esc(meta) + '</div><div class="rule-app-pkg">' + esc(pkg) + '</div></div>' +
-				'<span class="tag ' + (eff && (eff.main || eff.child) ? 'primary' : 'error') + '">' + esc(eff && (eff.main || eff.child) ? appModeText(eff) : '范围为空') + '</span>' +
-				(!flags.enabled ? '<span class="tag">已暂停</span>' : '') +
+				'<button type="button" class="rule-app-main" data-rule-app-open="' + esc(pkg) + '" aria-label="查看 ' + esc(meta) + ' 的应用规则">' +
+				'<span class="rule-app-name">' + esc(meta) + '</span>' +
+				'<span class="rule-app-pkg">' + esc(pkg) + '</span>' +
+				'<span class="rule-app-meta"><span class="tag ' + (eff && (eff.main || eff.child) ? 'primary' : 'error') + '">' +
+				esc(eff && (eff.main || eff.child) ? appModeText(eff) : '范围为空') + '</span>' +
+				(!flags.enabled ? '<span class="tag">已暂停</span>' : '') + '</span>' +
+				'</button>' +
+				'<label class="switch" aria-label="' + esc('启用应用规则 ' + meta) + '">' +
+				'<input type="checkbox" data-rule-app-enabled="' + esc(pkg) + '"' + (flags.enabled ? ' checked' : '') + (pending ? ' disabled' : '') + '>' +
+				'<span class="switch-track"><span class="switch-thumb"></span></span></label>' +
 				'</div>';
 		});
 		box.innerHTML = html;
@@ -1719,6 +1801,31 @@
 		});
 	}
 
+	function addAppRule(pkg) {
+		var app = findApp(pkg);
+		if (!app || app.locked) {
+			toast('该应用受系统保护，不能加入自动清理', 'error');
+			return Promise.resolve();
+		}
+		if (S.selected.has(pkg) || S.pendingApps[pkg]) return Promise.resolve();
+		S.pendingApps[pkg] = true;
+		S.selected.set(pkg, { main: true, child: true, enabled: true });
+		rerenderAppViews();
+		return api('app-set', pkg, '1', '1', '1', '1').then(function () {
+			return afterMutation();
+		}).then(function () {
+			delete S.pendingApps[pkg];
+			rerenderAppViews();
+			closeSheet();
+			toast('已添加应用规则：' + appLabel(pkg), 'good');
+		}).catch(function (e) {
+			S.selected.delete(pkg);
+			delete S.pendingApps[pkg];
+			rerenderAppViews();
+			toastError(e);
+		});
+	}
+
 	function askRemoveAppRule(pkg) {
 		if (!S.selected.has(pkg) || S.pendingApps[pkg]) return;
 		confirmDialog({
@@ -1933,17 +2040,14 @@
 			html += '<div class="callout warn">' + ic('lock') + '<p><b>系统保护应用</b><br>这个应用属于核心系统组件，不能加入自动清理，也不能在这里结束进程。</p></div>';
 		}
 		html += '<div class="sheet-section">' +
-			'<h3 class="sheet-section-title">自动清理</h3>' +
-			'<div class="sheet-choice-row">' +
-			'<div class="sheet-choice-copy"><b>启用自动清理</b><span>' +
-			(selected
-				? (ruleEnabled ? '已启用；看门狗会按下方范围清理它。' : '已暂停；规则与父子范围保留，自动清理会跳过它。')
-				: '打开后加入应用规则，默认清理主进程和子进程；可在下方即时调整范围。') +
-			'</span></div>' +
-			'<label class="switch" aria-label="启用自动清理"><input type="checkbox" data-sheet-app-enabled="' + esc(pkg) + '"' +
-			(ruleEnabled ? ' checked' : '') + (locked || pending ? ' disabled' : '') + '><span class="switch-track"><span class="switch-thumb"></span></span></label>' +
-			'</div>';
+			'<h3 class="sheet-section-title">自动清理</h3>';
 		if (selected) {
+			html += '<div class="sheet-choice-row">' +
+				'<div class="sheet-choice-copy"><b>应用规则</b><span>' +
+				(ruleEnabled ? '已启用；看门狗会按下方范围清理它。' : '已暂停；规则与父子范围保留，自动清理会跳过它。') +
+				'</span></div>' +
+				'<span class="tag ' + (ruleEnabled ? 'primary' : '') + '">' + (ruleEnabled ? '已启用' : '已暂停') + '</span>' +
+				'</div>';
 			html += '<div class="segmented mode-picker" id="appModePicker" role="group" aria-label="清理范围">' +
 				'<button type="button" class="seg-btn' + (flags.main && flags.child ? ' active' : '') + '" data-app-mode="all" aria-pressed="' + (flags.main && flags.child ? 'true' : 'false') + '"' + (pending ? ' disabled' : '') + '>全部</button>' +
 				'<button type="button" class="seg-btn' + (flags.main && !flags.child ? ' active' : '') + '" data-app-mode="main" aria-pressed="' + (flags.main && !flags.child ? 'true' : 'false') + '"' + (pending ? ' disabled' : '') + '>仅主进程</button>' +
@@ -1951,6 +2055,10 @@
 				'</div>' +
 				'<p class="sheet-note">范围为该应用单独保存；主进程和子进程至少保留一种。</p>';
 			html += '<button type="button" class="btn ghost full" data-action="app-rule-remove" data-pkg="' + esc(pkg) + '"' + (pending ? ' disabled' : '') + '>' + ic('trash') + '<span>移除应用规则</span></button>';
+		} else {
+			html += '<p class="sheet-note">' +
+				(locked ? '系统保护应用不能添加应用规则。' : '尚未添加应用规则。应用规则的开关和添加入口在规则页。') +
+				'</p>';
 		}
 		html += '</div>';
 		html += '<div class="sheet-section">' +
@@ -1986,8 +2094,8 @@
 		var checks = [];
 		var enabled = st.enabled === '1';
 		var running = st.running === '1';
-		var mode = st.mode === 'balanced' ? '均衡高效' : '深度省电';
-		var interval = toInt(st.poll_interval, POLL_SAVER);
+		var mode = MODE_LABEL[st.mode] || '深度省电';
+		var interval = fmtPollSeconds(toNum(st.poll_interval, POLL_SAVER));
 		var active = toInt(st.rules_active, 0);
 		var total = toInt(st.rules_total, 0);
 		var appTotal = toInt(st.apps_selected, 0);
@@ -2023,7 +2131,7 @@
 			desc: '启用 ' + appEnabled + ' 条 / 共 ' + appTotal + ' 条应用规则'
 		} : {
 			tone: 'warn', title: '没有启用的应用规则',
-			desc: '在应用页打开应用规则开关，并按需要实时调整主进程 / 子进程范围。'
+			desc: '在规则页添加应用规则，并按需要实时调整主进程 / 子进程范围。'
 		});
 		if (running && enabled) {
 			if (st.screen === 'off') {
@@ -2176,7 +2284,7 @@
 			'<div class="app-tags">' +
 			'<span class="tag ' + (st.enabled === '1' ? 'primary' : '') + '">总开关' + (st.enabled === '1' ? '开启' : '关闭') + '</span>' +
 			'<span class="tag ' + (st.running === '1' ? 'primary' : '') + '">' + (st.running === '1' ? '看门狗运行中' : '看门狗未运行') + '</span>' +
-			'<span class="tag">' + esc(st.mode === 'balanced' ? '均衡高效' : '深度省电') + '</span>' +
+			'<span class="tag">' + esc(MODE_LABEL[st.mode] || '深度省电') + '</span>' +
 			'<span class="tag">规则 ' + toInt(st.rules_active, 0) + ' / ' + toInt(st.rules_total, 0) + '</span>' +
 			'<span class="tag">应用规则 ' + (st.apps_enabled === undefined ? toInt(st.apps_selected, 0) : toInt(st.apps_enabled, 0)) + ' / ' + toInt(st.apps_selected, 0) + '</span>' +
 			'</div>' +
@@ -2259,6 +2367,53 @@
 		box.innerHTML = html;
 	}
 
+	function fillAppPicker() {
+		var box = $('#pickAppList');
+		if (!box) return;
+		if (!S.appsLoaded) {
+			box.innerHTML = skeletonRows(5);
+			return;
+		}
+		var q = S.pickAppQuery.trim().toLowerCase();
+		var apps = S.installed.filter(function (a) {
+			return !a.locked && !S.selected.has(a.pkg);
+		}).map(function (a) {
+			return { pkg: a.pkg, label: appLabel(a.pkg), type: a.type };
+		}).filter(function (a) {
+			return !q || a.label.toLowerCase().indexOf(q) >= 0 || a.pkg.toLowerCase().indexOf(q) >= 0;
+		});
+		apps.sort(function (a, b) { return collator.compare(a.label, b.label) || a.pkg.localeCompare(b.pkg); });
+		if (!apps.length) {
+			box.innerHTML = emptyHtml('apps', '没有可添加的应用', S.installed.length ? '所有可加入的应用都已经有应用规则。' : '还没有读取到应用列表。');
+			return;
+		}
+		var html = '';
+		apps.forEach(function (a) {
+			html += '<button type="button" class="pick-item" data-pick-app="' + esc(a.pkg) + '">' +
+				'<span class="pick-app-name">' + esc(a.label) + '</span>' +
+				'<span class="pick-meta">' + esc(a.pkg) + '</span></button>';
+		});
+		box.innerHTML = html;
+	}
+
+	function buildAppPickerSheet() {
+		var html = sheetHead('apps', '添加应用规则', '选择应用后会创建一条新的应用规则', '');
+		html += '<label class="search-box pick-search">' + ic('search') +
+			'<input id="pickAppSearch" type="search" inputmode="search" autocomplete="off" placeholder="搜索应用名或包名" value="' + esc(S.pickAppQuery) + '">' +
+			'</label><div id="pickAppList" class="pick-list"></div>';
+		return html;
+	}
+
+	function openAppPicker() {
+		S.pickAppQuery = '';
+		showSheet('appPicker');
+		if (!S.appsLoaded) {
+			loadAppsAndProcesses(true).then(function () {
+				if (S.sheet && S.sheet.type === 'appPicker') renderSheet(true);
+			});
+		}
+	}
+
 	function buildPickSheet() {
 		var html = sheetHead('rule-list', '从运行中的进程选择', '点一个进程名填入规则输入框，不会直接添加', '');
 		html += '<label class="search-box pick-search" style="margin-top:8px">' + ic('search') +
@@ -2287,9 +2442,20 @@
 			case 'reloadProgress': html = buildReloadProgressSheet(); break;
 			case 'reloadError': html = buildReloadErrorSheet(); break;
 			case 'pickProcess': html = buildPickSheet(); break;
+			case 'appPicker': html = buildAppPickerSheet(); break;
 			default: html = '';
 		}
 		body.innerHTML = html;
+		if (S.sheet.type === 'appPicker') {
+			fillAppPicker();
+			var appPickInput = $('#pickAppSearch');
+			if (appPickInput) {
+				appPickInput.addEventListener('input', function () {
+					S.pickAppQuery = appPickInput.value || '';
+					fillAppPicker();
+				});
+			}
+		}
 		if (S.sheet.type === 'pickProcess') {
 			fillPickList();
 			var input = $('#pickSearch');
@@ -2385,7 +2551,7 @@
 	// this is synchronous and does not trigger any root command or large
 	// re-render. Data loading is kicked off separately, after the paint.
 	function paintPage(page, initial) {
-		if (page !== 'apps' && page !== 'rules' && page !== 'logs') return;
+		if (page !== 'apps' && page !== 'rules' && page !== 'test' && page !== 'logs') return;
 		S.page = page;
 		$$('.page').forEach(function (el) {
 			el.hidden = el.getAttribute('data-page') !== page;
@@ -2413,6 +2579,8 @@
 		} else if (page === 'rules') {
 			if (!S.rulesLoaded) loadRules(true);
 			ensureLabelsForVisible(80);
+		} else if (page === 'test') {
+			refreshStatus(true);
 		} else if (page === 'logs') {
 			// renderLogs skips rebuilding when the visible data is unchanged.
 			renderLogs();
@@ -2421,7 +2589,7 @@
 	}
 
 	function setPage(page, initial) {
-		if (page !== 'apps' && page !== 'rules' && page !== 'logs') return;
+		if (page !== 'apps' && page !== 'rules' && page !== 'test' && page !== 'logs') return;
 		if (!initial && page === S.page) return;
 		paintPage(page, initial);
 		loadPageData(page);
@@ -2439,6 +2607,38 @@
 			toastError(e);
 		}).then(function () {
 			S.pendingMode = false;
+		});
+	}
+
+	function updateCustomPollPreview(tenths) {
+		var value = Math.max(1, Math.min(10, toInt(tenths, 5)));
+		var ms = value * 100;
+		setText('customPollValue', '每 ' + fmtPollSeconds(ms / 1000) + ' 秒 · 约每秒 ' + pollRateFromMs(ms) + ' 次');
+		setText('customHint', '亮屏每 ' + fmtPollSeconds(ms / 1000) + ' 秒');
+	}
+
+	function setCustomPoll(ms) {
+		ms = Math.max(100, Math.min(1000, Math.round(ms / 100) * 100));
+		if (S.pendingMode) { S.customDeferred = ms; return; }
+		if (S.status && S.status.mode === 'custom' && toInt(S.status.custom_ms, 0) === ms) return;
+		S.pendingMode = true;
+		S.customDragging = false;
+		if (S.status) {
+			S.status.mode = 'custom';
+			S.status.custom_ms = String(ms);
+			S.status.poll_interval = fmtPollSeconds(ms / 1000);
+			applyStatus(S.status);
+		}
+		api('set', 'custom-ms', String(ms)).then(function () {
+			return refreshStatus(true);
+		}).catch(function (e) {
+			toastError(e);
+			return refreshStatus(true);
+		}).then(function () {
+			S.pendingMode = false;
+			var next = S.customDeferred;
+			S.customDeferred = null;
+			if (next != null && next !== ms) setCustomPoll(next);
 		});
 	}
 
@@ -2656,8 +2856,12 @@
 	}
 
 	function handleSheetClick(e) {
-		var target = e.target.closest && e.target.closest('[data-action],[data-app-mode],[data-rule-scope-mode],[data-pick-name]');
+		var target = e.target.closest && e.target.closest('[data-action],[data-app-mode],[data-rule-scope-mode],[data-pick-name],[data-pick-app]');
 		if (!target) return;
+		if (target.hasAttribute('data-pick-app')) {
+			addAppRule(target.getAttribute('data-pick-app'));
+			return;
+		}
 		if (target.hasAttribute('data-pick-name')) {
 			var picked = target.getAttribute('data-pick-name');
 			var ruleInput = $('#ruleName');
@@ -2722,11 +2926,6 @@
 		}
 	}
 
-	function handleSheetChange(e) {
-		var input = e.target.closest && e.target.closest('[data-sheet-app-enabled]');
-		if (input) onAppRuleSwitch(input.getAttribute('data-sheet-app-enabled'), input);
-	}
-
 	function handleDialogClick(e) {
 		var btn = e.target.closest && e.target.closest('[data-dialog]');
 		if (!btn) return;
@@ -2754,6 +2953,18 @@
 			var btn = e.target.closest('.mode-btn');
 			if (btn) changeMode(btn.getAttribute('data-mode'));
 		});
+		$('#btnTheme').addEventListener('click', toggleTheme);
+		var customRange = $('#customPollRange');
+		if (customRange) {
+			customRange.addEventListener('input', function () {
+				S.customDragging = true;
+				updateCustomPollPreview(this.value);
+			});
+			customRange.addEventListener('change', function () {
+				S.customDragging = false;
+				setCustomPoll(toInt(this.value, 5) * 100);
+			});
+		}
 		$('#masterSwitch').addEventListener('change', function (e) { onMasterChange(e.target); });
 
 		$('#btnSelfcheck').addEventListener('click', openSelfcheck);
@@ -2815,12 +3026,6 @@
 				openSheetEl();
 			}
 		});
-		$('#appList').addEventListener('change', function (e) {
-			var input = e.target.closest && e.target.closest('[data-app-enabled]');
-			if (!input) return;
-			var row = input.closest('.app-row');
-			if (row) onAppRuleSwitch(row.getAttribute('data-pkg'), input);
-		});
 		$('#btnCleanPid').addEventListener('click', function () {
 			var input = $('#pidInput');
 			var value = input.value.trim();
@@ -2856,7 +3061,7 @@
 		$('#btnExport').addEventListener('click', function () { exportBackup(this); });
 		$('#btnResetRules').addEventListener('click', askResetRules);
 		$('#btnClearRules').addEventListener('click', askClearRules);
-		$('#btnGoApps').addEventListener('click', function () { setPage('apps'); });
+		$('#btnAddAppRule').addEventListener('click', openAppPicker);
 		$('#ruleList').addEventListener('change', function (e) {
 			var input = e.target.closest('[data-rule-toggle]');
 			if (input) onRuleToggle(input);
@@ -2866,6 +3071,15 @@
 			if (scopeBtn) { openRuleScope(scopeBtn.getAttribute('data-rule-scope')); return; }
 			var del = e.target.closest('[data-rule-delete]');
 			if (del) onRuleDelete(del.getAttribute('data-rule-delete'));
+		});
+		$('#ruleApps').addEventListener('change', function (e) {
+			var input = e.target.closest && e.target.closest('[data-rule-app-enabled]');
+			if (input) onAppRuleSwitch(input.getAttribute('data-rule-app-enabled'), input);
+		});
+		$('#ruleApps').addEventListener('click', function (e) {
+			var open = e.target.closest && e.target.closest('[data-rule-app-open]');
+			if (!open) return;
+			showSheet('app', { pkg: open.getAttribute('data-rule-app-open') });
 		});
 
 		$('#logTabs').addEventListener('click', function (e) {
@@ -2879,7 +3093,6 @@
 
 		$('#scrim').addEventListener('click', function () { closeSheet(); });
 		$('#sheetBody').addEventListener('click', handleSheetClick);
-		$('#sheetBody').addEventListener('change', handleSheetChange);
 		$('#dialog').addEventListener('click', handleDialogClick);
 		// App icons come from the manager's ksu://icon/ bridge. If a host does
 		// not implement it, remove the failed image and keep the letter tile.
@@ -2907,7 +3120,7 @@
 	function startTimers() {
 		if (timersStarted) return;
 		timersStarted = true;
-		setInterval(function () { if (!document.hidden) refreshStatus(true); }, 3000);
+		setInterval(function () { if (!document.hidden) refreshStatus(true); }, STATUS_REFRESH_MS);
 		setInterval(tickRuntime, 1000);
 		setInterval(function () {
 			if (!document.hidden && S.page === 'apps') refreshProcesses(true);
@@ -2932,6 +3145,7 @@
 	function init() {
 		S.native = Native.available;
 		$('#mockBadge').hidden = Native.available;
+		syncThemeButton();
 		bindEvents();
 		// First paint must never wait for pm/label scans. Show the shell and
 		// skeletons immediately; only the small status call gates controls.

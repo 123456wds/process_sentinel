@@ -8,6 +8,7 @@
 	<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
 	<meta name="format-detection" content="telephone=no">
 	<title>进程哨兵</title>
+	<script src="js/theme.js"></script>
 	<link rel="stylesheet" href="css/miuix.css">
 </head>
 <body>
@@ -33,6 +34,8 @@
 		<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="M5 12h14"/></symbol>
 		<symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.2v13.6L19 12 8 5.2Z"/></symbol>
 		<symbol id="i-moon" viewBox="0 0 24 24"><path d="M19.5 14.2A8 8 0 0 1 9.8 4.5 8.1 8.1 0 1 0 19.5 14.2Z"/></symbol>
+		<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2"/><path d="M12 19.3v2.2"/><path d="m4.7 4.7 1.6 1.6"/><path d="m17.7 17.7 1.6 1.6"/><path d="M2.5 12h2.2"/><path d="M19.3 12h2.2"/><path d="m4.7 19.3 1.6-1.6"/><path d="m17.7 6.3 1.6-1.6"/></symbol>
+		<symbol id="i-flask" viewBox="0 0 24 24"><path d="M9 3.5h6"/><path d="M10 3.5v6.2L5.3 18a2 2 0 0 0 1.8 3h9.8a2 2 0 0 0 1.8-3L14 9.7V3.5"/><path d="M7.5 15h9"/></symbol>
 		<symbol id="i-rule-list" viewBox="0 0 24 24"><path d="M8 6.5h11"/><path d="M5 6.5h.01"/><path d="M8 12h11"/><path d="M5 12h.01"/><path d="M8 17.5h11"/><path d="M5 17.5h.01"/></symbol>
 		<symbol id="i-cpu" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3.5V7"/><path d="M15 3.5V7"/><path d="M9 17v3.5"/><path d="M15 17v3.5"/><path d="M3.5 9H7"/><path d="M3.5 15H7"/><path d="M17 9h3.5"/><path d="M17 15h3.5"/></symbol>
 		<symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 3.5 19h17L12 4Z"/><path d="M12 9.5v4.2"/><path d="M12 16.7v.1"/></symbol>
@@ -57,6 +60,9 @@
 				</div>
 				<div class="appbar-actions">
 					<span id="mockBadge" class="preview-badge" hidden>演示模式</span>
+					<button class="icon-btn" id="btnTheme" type="button" aria-label="切换到深色主题">
+						<svg class="icon"><use href="#i-moon"></use></svg>
+					</button>
 					<button class="icon-btn" id="btnModuleInfo" type="button" aria-label="模块详情">
 						<svg class="icon"><use href="#i-info"></use></svg>
 					</button>
@@ -99,6 +105,19 @@
 							<span class="mode-icon"><svg class="icon"><use href="#i-bolt"></use></svg></span>
 							<span class="mode-copy"><b>均衡高效</b><small id="balancedHint">亮屏每 3 秒</small></span>
 						</button>
+						<button type="button" class="mode-btn" data-mode="custom" aria-pressed="false">
+							<span class="mode-icon"><svg class="icon"><use href="#i-clock"></use></svg></span>
+							<span class="mode-copy"><b>自定义</b><small id="customHint">亮屏每 0.5 秒</small></span>
+						</button>
+					</div>
+					<div class="custom-poll" id="customPollPanel" hidden>
+						<div class="custom-poll-head">
+							<span>自定义轮询间隔</span>
+							<strong id="customPollValue">每 0.5 秒</strong>
+						</div>
+						<input class="custom-poll-range" id="customPollRange" type="range" min="1" max="10" step="1" value="5" aria-label="自定义轮询间隔，从每秒 10 次到每秒 1 次">
+						<div class="custom-poll-scale"><span>每秒 10 次</span><span>每秒 1 次</span></div>
+						<p class="custom-poll-note">自定义轮询最低 0.1 秒一次，最高 1 秒一次。高速轮询会增加 CPU 使用和耗电。</p>
 					</div>
 					<div class="control-foot">
 						<svg class="icon"><use href="#i-moon"></use></svg>
@@ -156,7 +175,7 @@
 
 					<div class="callout info app-scope-note">
 						<svg class="icon"><use href="#i-info"></use></svg>
-						<p>应用规则现在有<b>独立开关</b>：关闭会暂停并保留主 / 子范围；点应用行进入详情，可实时切换“全部 / 仅主进程 / 仅子进程”或移除规则。</p>
+						<p>应用规则的<b>开关已移到规则页</b>；这里用于查看运行中的应用。点应用行可调整现有规则的范围，或直接手动清理。</p>
 					</div>
 
 					<div class="search-row">
@@ -196,37 +215,7 @@
 					<p class="field-note">系统保护进程会被拒绝；输入应用 PID 时无需再填 UID。</p>
 				</article>
 
-				<article class="card test-proc-card">
-					<div class="section-head">
-						<div>
-							<h2>创建测试进程</h2>
-							<p class="section-sub" id="testProcStatus">用于验证规则、应用规则和父子范围是否按预期命中</p>
-						</div>
-					</div>
-					<div class="test-proc-form">
-						<label class="input-box">
-							<span>基础名</span>
-							<input id="testProcName" type="text" autocomplete="off" spellcheck="false" placeholder="com.test.process_sentinel" value="com.test.process_sentinel">
-						</label>
-						<div class="rule-option-row">
-							<span class="rule-option-label">创建对象</span>
-							<div class="rule-scope-pills" id="testProcScope" role="group" aria-label="创建对象">
-								<label class="scope-pill"><input type="checkbox" id="testProcMain" checked><span>主进程</span></label>
-								<label class="scope-pill"><input type="checkbox" id="testProcChild" checked><span>子进程</span></label>
-							</div>
-						</div>
-						<div class="test-proc-actions">
-							<button class="btn primary" id="btnTestProcCreate" type="button">
-								<svg class="icon"><use href="#i-plus"></use></svg><span>创建测试进程</span>
-							</button>
-							<button class="btn secondary" id="btnTestProcStop" type="button" disabled>
-								<svg class="icon"><use href="#i-trash"></use></svg><span>结束测试进程</span>
-							</button>
-						</div>
-					</div>
-					<p class="field-note">会真实启动以 root UID 运行的测试进程；基础名不含 <code>:</code> 或 <code>/</code>，子进程名为“基础名:child”。创建后在规则页添加匹配规则，或为同名包选择应用规则，再执行清理即可验证；系统保护名仍不会清理。测试进程 15 分钟后自动退出，也可点“结束测试进程”。</p>
-				</article>
-				<p class="footer-note">进程哨兵 v1.3.1 · 作者 Fu＆DSH · 数据与规则仅保存在本机</p>
+				<p class="footer-note">进程哨兵 v1.3.2 · 作者 Fu＆DSH · 数据与规则仅保存在本机</p>
 			</section>
 
 			<!-- ============================== 规则 ============================== -->
@@ -297,14 +286,58 @@
 				<article class="card app-rules-card">
 					<div class="section-head">
 						<div>
-							<h2>按应用清理</h2>
-							<p class="section-sub">在应用页选中的应用会出现在这里</p>
+							<h2>应用规则</h2>
+							<p class="section-sub" id="appRulesSummary">正在读取应用规则…</p>
 						</div>
-						<button class="text-btn" id="btnGoApps" type="button">去应用页</button>
+						<button class="text-btn" id="btnAddAppRule" type="button">
+							<svg class="icon"><use href="#i-plus"></use></svg><span>添加应用规则</span>
+						</button>
 					</div>
 					<div id="ruleApps" class="rule-apps"></div>
 				</article>
-				<p class="footer-note">还原默认只会替换进程规则，已选应用保持不变</p>
+				<p class="footer-note">应用规则开关和范围会自动保存；还原默认只会替换进程规则</p>
+			</section>
+
+			<!-- ============================== 测试 ============================== -->
+			<section class="page" id="page-test" data-page="test" hidden>
+				<div class="page-head">
+					<div>
+						<h1 class="page-title">测试</h1>
+						<p class="page-sub">创建临时进程，验证规则与主/子进程范围</p>
+					</div>
+				</div>
+
+				<article class="card test-proc-card">
+					<div class="section-head">
+						<div>
+							<h2>创建测试进程</h2>
+							<p class="section-sub" id="testProcStatus">用于验证规则、应用规则和父子范围是否按预期命中</p>
+						</div>
+					</div>
+					<div class="test-proc-form">
+						<label class="input-box">
+							<span>基础名</span>
+							<input id="testProcName" type="text" autocomplete="off" spellcheck="false" placeholder="com.test.process_sentinel" value="com.test.process_sentinel">
+						</label>
+						<div class="rule-option-row">
+							<span class="rule-option-label">创建对象</span>
+							<div class="rule-scope-pills" id="testProcScope" role="group" aria-label="创建对象">
+								<label class="scope-pill"><input type="checkbox" id="testProcMain" checked><span>主进程</span></label>
+								<label class="scope-pill"><input type="checkbox" id="testProcChild" checked><span>子进程</span></label>
+							</div>
+						</div>
+						<div class="test-proc-actions">
+							<button class="btn primary" id="btnTestProcCreate" type="button">
+								<svg class="icon"><use href="#i-plus"></use></svg><span>创建测试进程</span>
+							</button>
+							<button class="btn secondary" id="btnTestProcStop" type="button" disabled>
+								<svg class="icon"><use href="#i-trash"></use></svg><span>结束测试进程</span>
+							</button>
+						</div>
+					</div>
+					<p class="field-note">会真实启动以 root UID 运行的测试进程；基础名不含 <code>:</code> 或 <code>/</code>，子进程名为“基础名:child”。创建后在规则页添加匹配规则，或为同名包选择应用规则，再执行清理即可验证；系统保护名仍不会清理。测试进程 15 分钟后自动退出，也可点“结束测试进程”。</p>
+				</article>
+				<p class="footer-note">测试进程独立于自动清理总开关；关闭总开关不会结束已创建的测试进程</p>
 			</section>
 
 			<!-- ============================== 日志 ============================== -->
@@ -348,6 +381,10 @@
 			<button type="button" class="nav-item" data-page="rules">
 				<span class="nav-icon"><svg class="icon"><use href="#i-rules"></use></svg></span>
 				<span class="nav-label">规则</span>
+			</button>
+			<button type="button" class="nav-item" data-page="test">
+				<span class="nav-icon"><svg class="icon"><use href="#i-flask"></use></svg></span>
+				<span class="nav-label">测试</span>
 			</button>
 			<button type="button" class="nav-item" data-page="logs">
 				<span class="nav-icon"><svg class="icon"><use href="#i-logs"></use></svg></span>

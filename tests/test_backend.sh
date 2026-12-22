@@ -130,7 +130,7 @@ spawn_sleeper() {
 echo "== 1. defaults and protected configuration =="
 	new_env
 	S=$(PCTL status)
-	has "version is 1.3.1" "$S" "version=1.3.1"
+	has "version is 1.3.2" "$S" "version=1.3.2"
 	has "default saver poll = 10s" "$S" "poll_interval=10"
 has "screen-off timer = 1800s" "$S" "off_interval=1800"
 has "screen-off pulse budget = 5s" "$S" "pulse_seconds=5"
@@ -140,6 +140,13 @@ has "default rules" "$S" "rules_active=5"
 	OUT=$(PCTL set clean-main 0 2>&1); has "legacy global scope key rejected" "$OUT" "error=invalid-key"
 	if PCTL status | grep -q '^app_main='; then bad "global app_main field removed"; else ok "global app_main field removed"; fi
 	OUT=$(PCTL set mode balanced 2>&1); has "balanced interval = 3s" "$OUT" "poll_interval=3"
+	OUT=$(PCTL set mode custom 2>&1); has "custom mode accepted" "$OUT" "mode=custom"; has "custom default interval = 0.5s" "$OUT" "poll_interval=0.5"
+	OUT=$(PCTL set custom-ms 100 2>&1); has "custom minimum = every 0.1s" "$OUT" "poll_interval=0.1"; has "custom minimum persists" "$OUT" "custom_ms=100"
+	OUT=$(PCTL set custom-ms 1000 2>&1); has "custom maximum = every 1.0s" "$OUT" "poll_interval=1.0"
+	OUT=$(PCTL set custom-ms 99 2>&1); has "custom interval below range rejected" "$OUT" "error=invalid-custom-ms"
+	OUT=$(PCTL set custom-ms 250 2>&1); has "custom interval requires 0.1s steps" "$OUT" "error=invalid-custom-ms"
+	OUT=$(PCTL set custom-ms 1001 2>&1); has "custom interval above range rejected" "$OUT" "error=invalid-custom-ms"
+	PCTL set mode saver >/dev/null
 
 echo "== 2. rule and app safety =="
 new_env
@@ -406,6 +413,17 @@ PCTL rule-add fuzzy com.test.rootproc 1 1 >/dev/null
 OUT=$(PCTL clean-now 2>&1); has "registered UID-0 test process is cleaned" "$OUT" "killed=1"
 if kill -0 "$R1" 2>/dev/null; then bad "registered UID-0 test process survived"; else ok "registered UID-0 test process cleaned"; fi
 if kill -0 "$R2" 2>/dev/null; then ok "unregistered UID-0 lookalike survives"; else bad "unregistered UID-0 process was killed"; fi
+
+echo "== 5c. custom polling cadence =="
+new_realproc_env
+OUT=$(PCTL set custom-ms 200 2>&1); has "custom 0.2s mode set" "$OUT" "ok=1"
+OUT=$(PCTL start 2>&1); has "custom watchdog starts" "$OUT" "ok=1"
+if wait_for 4 status_has running 1; then ok "custom watchdog running"; else bad "custom watchdog running timeout"; fi
+sleep 1.4
+CP=$(PCTL status | sed -n 's/^today_passes=//p')
+if [ "${CP:-0}" -ge 2 ]; then ok "custom polling runs multiple passes per second"; else bad "custom polling cadence too slow (passes=${CP:-0})"; fi
+PCTL stop >/dev/null
+sleep 0.2
 
 echo "== 6. screen-off pulse budget (accelerated test only) =="
 new_env

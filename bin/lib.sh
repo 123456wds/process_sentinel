@@ -2,10 +2,11 @@
 # Process Sentinel shared library.
 # Target shell: Android mksh (/system/bin/sh). Do not replace with bash.
 
-PC_VERSION="1.3.1"
+PC_VERSION="1.3.2"
 PC_CONFIG_VERSION=2
 PC_POLL_SAVER="${SENTINEL_POLL_SAVER:-10}"
 PC_POLL_BALANCED="${SENTINEL_POLL_BALANCED:-3}"
+PC_CUSTOM_DEFAULT_MS=500
 PC_OFF_INTERVAL="${SENTINEL_OFF_INTERVAL:-1800}"
 PC_PULSE_SECONDS="${SENTINEL_PULSE_SECONDS:-5}"
 PC_SCREEN_TICK="${SENTINEL_SCREEN_TICK:-30}"
@@ -88,7 +89,7 @@ pc_ensure_data() {
 		[ -f "$PC_RULES" ] || cp "$MODDIR/defaults/rules.tsv" "$PC_RULES" 2>/dev/null
 		[ -f "$PC_APPS" ] || cp "$MODDIR/defaults/apps.tsv" "$PC_APPS" 2>/dev/null
 	fi
-	[ -f "$PC_CONFIG" ] || printf 'CONFIG_VERSION=2\nENABLED=1\nMODE=saver\n' > "$PC_CONFIG"
+	[ -f "$PC_CONFIG" ] || printf 'CONFIG_VERSION=2\nENABLED=1\nMODE=saver\nCUSTOM_MS=500\n' > "$PC_CONFIG"
 	[ -f "$PC_RULES" ] || : > "$PC_RULES"
 	[ -f "$PC_APPS" ] || : > "$PC_APPS"
 	[ -f "$PC_STATE" ] || : > "$PC_STATE"
@@ -118,11 +119,66 @@ pc_atomic_write() {
 # ---------------------------------------------------------------------------
 
 pc_mode_interval() {
-	if [ "${MODE:-saver}" = "balanced" ]; then
-		pc_emit_n "$PC_POLL_BALANCED"
-	else
-		pc_emit_n "$PC_POLL_SAVER"
+	case "${MODE:-saver}" in
+		balanced)
+			pc_emit_n "$PC_POLL_BALANCED"
+			;;
+		custom)
+			_mi_ms=${CUSTOM_MS:-$PC_CUSTOM_DEFAULT_MS}
+			pc_valid_custom_ms "$_mi_ms" || _mi_ms=$PC_CUSTOM_DEFAULT_MS
+			pc_emit_n "$(( _mi_ms / 1000 )).$(( (_mi_ms % 1000) / 100 ))"
+			;;
+		*)
+			pc_emit_n "$PC_POLL_SAVER"
+			;;
+	esac
+}
+
+pc_mode_interval_ms() {
+	case "${MODE:-saver}" in
+		balanced)
+			pc_emit_n "$(( PC_POLL_BALANCED * 1000 ))"
+			;;
+		custom)
+			_mi2_ms=${CUSTOM_MS:-$PC_CUSTOM_DEFAULT_MS}
+			pc_valid_custom_ms "$_mi2_ms" || _mi2_ms=$PC_CUSTOM_DEFAULT_MS
+			pc_emit_n "$_mi2_ms"
+			;;
+		*)
+			pc_emit_n "$(( PC_POLL_SAVER * 1000 ))"
+			;;
+	esac
+}
+
+# Centisecond monotonic clock for sub-second custom polling. /proc/uptime has
+# two decimal places on Android/Linux and reading it via the shell builtin
+# avoids a `date` fork on every loop while awake.
+pc_now_cs() {
+	NOW_CS=0
+	if IFS=' ' read -r _pnc_up _pnc_idle < /proc/uptime 2>/dev/null; then
+		_pnc_sec=${_pnc_up%%.*}
+		_pnc_frac=${_pnc_up#*.}
+		case "$_pnc_sec" in ''|*[!0-9]*) _pnc_sec=0 ;; esac
+		case "$_pnc_frac" in
+			[0-9][0-9]*) _pnc_frac=${_pnc_frac:0:2} ;;
+			[0-9]) _pnc_frac="${_pnc_frac}0" ;;
+			*) _pnc_frac="00" ;;
+		esac
+		NOW_CS=$(( _pnc_sec * 100 + 1${_pnc_frac} - 100 ))
+		return 0
 	fi
+	NOW_CS=$(( $(date +%s) * 100 ))
+	return 0
+}
+
+pc_wake_watchdog_now() {
+	[ -p "$PC_WAKE_FIFO" ] || return 0
+	(
+		exec 8<> "$PC_WAKE_FIFO" 2>/dev/null || exit 0
+		pc_emit wake >&8 2>/dev/null
+		exec 8>&- 2>/dev/null
+	) 2>/dev/null
+	return 0
 }
 
 pc_is_uint() {
@@ -141,9 +197,18 @@ pc_is_flag() {
 
 pc_valid_mode() {
 	case "${1:-}" in
-		saver|balanced) return 0 ;;
+		saver|balanced|custom) return 0 ;;
 	esac
 	return 1
+}
+
+pc_valid_custom_ms() {
+	_pv_custom=${1:-}
+	pc_is_uint "$_pv_custom" || return 1
+	[ "$_pv_custom" -ge 100 ] || return 1
+	[ "$_pv_custom" -le 1000 ] || return 1
+	[ $(( _pv_custom % 100 )) -eq 0 ] || return 1
+	return 0
 }
 
 pc_valid_pkg() {
@@ -188,6 +253,7 @@ pc_fmt_mb() {
 pc_load_config() {
 	ENABLED=1
 	MODE=saver
+	CUSTOM_MS=$PC_CUSTOM_DEFAULT_MS
 	CONFIG_VERSION=0
 	[ -r "$PC_CONFIG" ] || return 0
 	while IFS='=' read -r _lc_key _lc_val || [ -n "$_lc_key" ]; do
@@ -197,6 +263,9 @@ pc_load_config() {
 				;;
 			MODE)
 				if pc_valid_mode "$_lc_val"; then MODE=$_lc_val; fi
+				;;
+			CUSTOM_MS)
+				if pc_valid_custom_ms "$_lc_val"; then CUSTOM_MS=$_lc_val; fi
 				;;
 			CONFIG_VERSION) pc_is_uint "$_lc_val" && CONFIG_VERSION=$_lc_val ;;
 		esac
@@ -209,6 +278,7 @@ pc_save_config() {
 # Values are validated by pcctl; keep one KEY=VALUE per line.
 ENABLED=$ENABLED
 MODE=$MODE
+CUSTOM_MS=$CUSTOM_MS
 CONFIG_VERSION=$PC_CONFIG_VERSION" | pc_atomic_write "$PC_CONFIG"
 }
 
@@ -875,6 +945,8 @@ pc_clean_pass() {
 	CP_WANT_CHILD=${5:-1}
 	CP_BUDGET=${6:-0}
 	CP_START=$(date +%s)
+	pc_now_cs
+	CP_START_CS=$NOW_CS
 	CP_STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 	CP_DEADLINE=0
 	CP_CLOCK=epoch
@@ -988,6 +1060,7 @@ pc_clean_pass() {
 	PL_SCANNED=$CP_SCANNED
 	PL_DURATION=$CP_DURATION
 	PL_PASS_START=$CP_START
+	PL_PASS_START_CS=$CP_START_CS
 	# Do not keep the loaded rule/app lists resident between passes.
 	set -A RL_EXACT_MAIN --
 	set -A RL_EXACT_CHILD --
@@ -1182,7 +1255,8 @@ pc_write_backup() {
 		pc_emit "  \"exportedAt\": \"$_wb_iso\","
 		pc_emit '  "config": {'
 		pc_emit "    \"enabled\": $_wb_enabled,"
-		pc_emit "    \"mode\": \"$MODE\""
+		pc_emit "    \"mode\": \"$MODE\","
+		pc_emit "    \"custom_ms\": $CUSTOM_MS"
 		pc_emit '  },'
 		pc_emit '  "rules": ['
 		_wb_first=1

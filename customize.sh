@@ -30,7 +30,7 @@ for f in \
 	[ -f "$MODPATH/$f" ] && chmod 0755 "$MODPATH/$f"
 done
 
-ui_print "- 进程哨兵 v1.3.1 已安装"
+ui_print "- 进程哨兵 v1.3.2 已安装"
 ui_print "- 守护进程会在下一次开机后自动启动"
 ui_print "- 在 root 管理器的模块页打开 WebUI 进行配置"
 ui_print "- 息屏后每 30 分钟只唤醒一次，单次最多 5 秒"

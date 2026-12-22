@@ -64,6 +64,7 @@ cmd_status() {
 		*) _screen=unknown ;;
 	esac
 	_interval=$(pc_mode_interval)
+	_custom_ms=$CUSTOM_MS
 	pc_test_proc_count
 
 	# Last hot reload lives in its own file so a watchdog startup can never
@@ -87,6 +88,7 @@ cmd_status() {
 enabled=$ENABLED
 mode=$MODE
 poll_interval=$_interval
+custom_ms=$_custom_ms
 off_interval=$PC_OFF_INTERVAL
 pulse_seconds=$PC_PULSE_SECONDS
 running=$_running
@@ -470,6 +472,18 @@ cmd_set() {
 				printf 'ok=1\nenabled=1\nrunning=1\npid=%s\n' "$_new"
 			fi
 			;;
+		custom-ms)
+			pc_valid_custom_ms "$_val" || fail "invalid-custom-ms"
+			pc_lock_acquire || fail "busy"
+			pc_load_config
+			CUSTOM_MS=$_val
+			MODE=custom
+			pc_save_config || { pc_lock_release; fail "write-failed"; }
+			pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "CUSTOM poll_ms=$_val mode=custom"
+			pc_lock_release
+			pc_wake_watchdog_now
+			printf 'ok=1\nmode=custom\npoll_interval=%s\ncustom_ms=%s\n' "$(pc_mode_interval)" "$CUSTOM_MS"
+			;;
 		mode)
 			pc_valid_mode "$_val" || fail "invalid-mode"
 			pc_lock_acquire || fail "busy"
@@ -478,7 +492,8 @@ cmd_set() {
 			pc_save_config || { pc_lock_release; fail "write-failed"; }
 			pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "MODE mode=$_val interval=$(pc_mode_interval)"
 			pc_lock_release
-			printf 'ok=1\nmode=%s\npoll_interval=%s\n' "$MODE" "$(pc_mode_interval)"
+			pc_wake_watchdog_now
+			printf 'ok=1\nmode=%s\npoll_interval=%s\ncustom_ms=%s\n' "$MODE" "$(pc_mode_interval)" "$CUSTOM_MS"
 			;;
 		*)
 			fail "invalid-key"
