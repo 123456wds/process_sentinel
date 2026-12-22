@@ -1,0 +1,7 @@
+id=process_sentinel
+name=进程哨兵
+version=v1.3.1
+versionCode=13001
+author=Fu＆DSH
+description=低常驻单看门狗：秒级轮询、应用规则开关、可创建测试进程；逐条标定主/子进程，息屏深睡、30 分钟短脉冲；带热重载与 Miuix WebUI。
+updateJson=https://raw.githubusercontent.com/123456wds/process_sentinel/main/update.json
