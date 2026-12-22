@@ -1,0 +1,2894 @@
+/* 进程哨兵 WebUI — offline single-page app (no CDN, no framework). */
+(function () {
+	'use strict';
+
+	var PCTL = '/data/adb/modules/process_sentinel/bin/pcctl';
+	var PAGE_SIZE = 40;
+	var MOCK_KEY = 'process_sentinel_mock_v5';
+	var LABEL_CACHE_KEY = 'process_sentinel_labels_v1';
+	var MODULE_VERSION = '1.2.0';
+	var POLL_SAVER = 10;
+	var POLL_BALANCED = 3;
+	var MODULE_AUTHOR = 'Fu＆DSH';
+
+	var $ = function (sel, root) { return (root || document).querySelector(sel); };
+	var $$ = function (sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); };
+
+	function esc(value) {
+		return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) {
+			return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch];
+		});
+	}
+
+	function q(value) {
+		return "'" + String(value).replace(/'/g, "'\\''") + "'";
+	}
+
+	function pct() {
+		var args = Array.prototype.slice.call(arguments);
+		return q(PCTL) + ' ' + args.map(q).join(' ');
+	}
+
+	function ic(name, cls) {
+		return '<svg class="icon' + (cls ? ' ' + cls : '') + '" aria-hidden="true"><use href="#i-' + name + '"></use></svg>';
+	}
+
+	function parseKV(text) {
+		var out = {};
+		String(text || '').split(/\r?\n/).forEach(function (line) {
+			var i = line.indexOf('=');
+			if (i > 0) out[line.slice(0, i)] = line.slice(i + 1);
+		});
+		return out;
+	}
+
+	function toInt(value, fallback) {
+		var n = Number(value);
+		return Number.isFinite(n) ? Math.floor(n) : (fallback || 0);
+	}
+
+	function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+	function stamp(epochSeconds) {
+		var d = new Date(epochSeconds * 1000);
+		return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' +
+			pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+	}
+
+	function todayStr() {
+		var d = new Date();
+		return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+	}
+
+	function fmtKB(kb) {
+		var n = Math.max(0, toInt(kb, 0));
+		if (n < 1024) return n + ' KB';
+		return (n / 1024).toFixed(n >= 10240 ? 0 : 1) + ' MB';
+	}
+
+	function fmtRuntime(seconds) {
+		var s = Math.max(0, toInt(seconds, 0));
+		if (s >= 86400) return Math.floor(s / 86400) + '天 ' + Math.floor((s % 86400) / 3600) + '时';
+		var h = Math.floor(s / 3600);
+		var m = Math.floor((s % 3600) / 60);
+		var sec = s % 60;
+		return pad2(h) + ':' + pad2(m) + ':' + pad2(sec);
+	}
+
+	function fmtClock(epochSeconds) {
+		if (!epochSeconds) return '—';
+		var d = new Date(epochSeconds * 1000);
+		return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+	}
+
+	function fmtDateShort(epochSeconds) {
+		if (!epochSeconds) return '';
+		var d = new Date(epochSeconds * 1000);
+		return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+	}
+
+	function fmtStampTime(value) {
+		var m = /^\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})$/.exec(String(value || ''));
+		return m ? m[1] : String(value || '');
+	}
+
+	function fmtDateLabel(value) {
+		var m = /^(\d{4})-(\d{2})-(\d{2}) /.exec(String(value || ''));
+		return m ? (m[2] + '-' + m[3]) : '';
+	}
+
+	function clampText(s, n) {
+		s = String(s || '');
+		return s.length > n ? s.slice(0, n - 1) + '…' : s;
+	}
+
+	var SOURCE_LABEL = {
+		auto: '自动', pulse: '息屏脉冲', manual: '手动', 'manual-apps': '手动 · 应用',
+		'manual-app': '手动 · 应用', pid: 'PID', watcher: '看门狗', config: '配置', guard: '预算保护'
+	};
+
+	var MODE_LABEL = { saver: '深度省电', balanced: '均衡高效' };
+	var PHASE_LABEL = { active: '亮屏轮询', sleep: '息屏休眠', pulse: '脉冲清理', idle: '已停止' };
+
+	var ERROR_TEXT = {
+		'protected': '该进程或应用受系统保护，不能清理',
+		'protected-app': '该应用受系统保护，不能加入清理',
+		'protected-name': '这个名称对应系统保护进程，规则不会生效',
+		'duplicate': '规则已存在，请直接修改原规则',
+		'not-found': '目标已不存在，请刷新后重试',
+		'busy': '看门狗正忙，请稍后再试',
+		'min-one': '主进程和子进程至少保留一种范围',
+		'fuzzy-too-short': '模糊匹配名称至少需要 4 个字符',
+		'invalid-name': '进程名不能为空，也不能包含换行、制表符等控制字符',
+		'invalid-package': '包名格式不正确',
+		'invalid-pid': 'PID 必须是数字',
+		'invalid-uid': 'UID 必须是数字',
+		'start-failed': '看门狗启动失败，请检查 root 管理器是否授予了权限',
+		'reload-start-failed': '热重载启动失败，请重试',
+		'pid-not-changed': '热重载后 PID 没有变化，已取消',
+		'disabled': '模块总开关已关闭',
+		'gone': '该进程已经退出',
+		'uid-mismatch': 'PID 对应进程已经变化，已取消清理',
+		'backup-failed': '备份写入失败，请检查存储空间',
+		'export-failed': '日志导出失败，请检查存储空间',
+		'clear-failed': '清空规则失败，请检查数据目录权限',
+		'invalid-main': '主进程范围参数不正确',
+		'invalid-child': '子进程范围参数不正确',
+		'reset-failed': '还原默认规则失败',
+		'data-init-failed': '无法创建模块数据目录',
+		'bridge-timeout': 'root 服务响应超时，请稍后重试',
+		'bridge-unavailable': '没有检测到可用的 root WebUI 接口',
+		'command-failed': '操作失败，请确认模块已正确安装并授予 root 权限',
+		'unknown-command': '未知操作'
+	};
+
+	function errorCode(err) {
+		if (!err) return 'command-failed';
+		return err.code || err.message || 'command-failed';
+	}
+
+	function errorText(err) {
+		var code = errorCode(err);
+		return ERROR_TEXT[code] || code;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Demo backend (only when the WebUI is opened outside a root host)   */
+	/* ------------------------------------------------------------------ */
+
+	var Mock = (function () {
+		var LOCKED = [
+			'android', 'com.android.systemui', 'com.android.phone', 'com.android.settings',
+			'com.android.providers.settings', 'com.android.networkstack', 'com.android.bluetooth',
+			'com.android.nfc', 'com.android.se', 'com.android.shell', 'com.android.permissioncontroller',
+			'com.android.externalstorage', 'com.android.providers.media.module', 'com.miui.home',
+			'com.miui.securitycenter', 'com.miui.securitycore', 'com.miui.powerkeeper', 'com.miui.rom',
+			'com.google.android.gms', 'com.google.android.gsf', 'com.android.vending',
+			'com.topjohnwu.magisk', 'io.github.a13e300.ksuwebui', 'com.dergoogler.mmrl',
+			'me.weishu.kernelsu', 'com.rifsxd.ksunext', 'me.bmax.apatch'
+		];
+
+		var APPS = [
+			{ pkg: 'com.tencent.mm', label: '微信', type: 'user' },
+			{ pkg: 'com.ss.android.ugc.aweme', label: '抖音', type: 'user' },
+			{ pkg: 'com.taobao.taobao', label: '淘宝', type: 'user' },
+			{ pkg: 'com.eg.android.AlipayGphone', label: '支付宝', type: 'user' },
+			{ pkg: 'com.autonavi.minimap', label: '高德地图', type: 'user' },
+			{ pkg: 'com.tencent.mobileqq', label: 'QQ', type: 'user' },
+			{ pkg: 'tv.danmaku.bili', label: '哔哩哔哩', type: 'user' },
+			{ pkg: 'com.xingin.xhs', label: '小红书', type: 'user' },
+			{ pkg: 'com.xiaomi.market', label: '应用商店', type: 'system' },
+			{ pkg: 'com.miui.analytics', label: '小米分析服务', type: 'system' },
+			{ pkg: 'com.miui.msa.global', label: 'MSA 广告服务', type: 'system' },
+			{ pkg: 'com.miui.home', label: '系统桌面', type: 'system' },
+			{ pkg: 'com.android.systemui', label: '系统界面', type: 'system' },
+			{ pkg: 'com.google.android.gms', label: 'Google Play 服务', type: 'system' },
+			{ pkg: 'com.android.settings', label: '设置', type: 'system' },
+			{ pkg: 'com.miui.securitycenter', label: '手机管家', type: 'system' },
+			{ pkg: 'com.android.vending', label: 'Google Play 商店', type: 'system' }
+		];
+
+		var LABELS = {};
+		APPS.forEach(function (a) { LABELS[a.pkg] = a.label; });
+
+		function defaultRules() {
+			return [
+				{ id: 'r001', enabled: true, mode: 'exact', name: 'com.miui.analytics' },
+				{ id: 'r002', enabled: true, mode: 'exact', name: 'com.miui.analytics:remote' },
+				{ id: 'r003', enabled: true, mode: 'exact', name: 'com.miui.systemAdSolution' },
+				{ id: 'r004', enabled: true, mode: 'exact', name: 'com.miui.msa.global' },
+				{ id: 'r005', enabled: true, mode: 'exact', name: 'com.xiaomi.mipicks' },
+				{ id: 'r006', enabled: false, mode: 'exact', name: 'com.google.android.gms:persistent' },
+				{ id: 'r007', enabled: false, mode: 'exact', name: 'com.google.android.gms:unstable' },
+				{ id: 'r008', enabled: false, mode: 'exact', name: 'com.tencent.mobileqq:MSF' },
+				{ id: 'r009', enabled: false, mode: 'exact', name: 'com.ss.android.ugc.aweme:push' },
+				{ id: 'r010', enabled: false, mode: 'exact', name: 'com.tencent.mm:push' }
+			].map(function (r) { r.main = true; r.child = true; return r; });
+		}
+
+		function proc(pid, uid, name, protectedFlag) {
+			return { pid: pid, uid: uid, name: name, isMain: name.indexOf(':') < 0, protected: !!protectedFlag };
+		}
+
+		function seed() {
+			var now = Math.floor(Date.now() / 1000);
+			var processes = [
+				proc(1, 0, 'init', true),
+				proc(663, 1000, 'system_server', true),
+				proc(985, 1000, 'com.miui.home', true),
+				proc(1240, 1000, 'com.android.systemui', true),
+				proc(4211, 10241, 'com.tencent.mm'),
+				proc(4256, 10241, 'com.tencent.mm:push'),
+				proc(5120, 10252, 'com.ss.android.ugc.aweme'),
+				proc(5188, 10252, 'com.ss.android.ugc.aweme:push'),
+				proc(6021, 10263, 'com.taobao.taobao'),
+				proc(6044, 10263, 'com.taobao.taobao:widget'),
+				proc(6200, 10274, 'com.eg.android.AlipayGphone'),
+				proc(6340, 10285, 'com.autonavi.minimap'),
+				proc(6410, 10296, 'com.tencent.mobileqq'),
+				proc(6422, 10296, 'com.tencent.mobileqq:MSF'),
+				proc(7001, 1000, 'com.miui.analytics'),
+				proc(7012, 1000, 'com.miui.msa.global'),
+				proc(7030, 1000, 'com.miui.systemAdSolution')
+			];
+			var prior = now - 420;
+			var priorStamp = stamp(prior);
+			return {
+				v: 5,
+				enabled: true,
+				mode: 'saver',
+				running: true,
+				pid: 4127,
+				started_at: now - 7512,
+				phase: 'active',
+				screen: 'on',
+				today: todayStr(),
+				todayKills: 23,
+				todayFreed: 496128,
+				todayPasses: 41,
+				totalKills: 128,
+				lastPoll: now - 28,
+				lastClean: now - 65,
+				lastSource: 'auto',
+				processes: processes,
+				apps: {
+					'com.ss.android.ugc.aweme': { main: false, child: true, enabled: true },
+					'com.taobao.taobao': { main: true, child: true, enabled: false }
+				},
+				rules: defaultRules(),
+				installed: APPS,
+				logs: {
+					detail: [
+						priorStamp + '\t[auto]\tPASS mode=all scanned=17 killed=0 freed_kb=0 duration=0s truncated=0',
+						priorStamp + '\t[auto]\tKILL pid=6180 uid=10263 name=com.taobao.taobao:widget match=app:com.taobao.taobao freed_kb=38912',
+						priorStamp + '\t[auto]\tKILL pid=7021 uid=1000 name=com.miui.analytics:remote match=rule:com.miui.analytics:remote freed_kb=24576',
+						priorStamp + '\t[watcher]\tSCREEN on pid=4127'
+					],
+					simple: [
+						priorStamp + '\t[auto]\t清理 2 个进程 · 释放 62.0 MB'
+					],
+					cleaned: [
+						priorStamp + '\t6180\t10263\tcom.taobao.taobao:widget\t38912\tapp:com.taobao.taobao\tauto',
+						priorStamp + '\t7021\t1000\tcom.miui.analytics:remote\t24576\trule:com.miui.analytics:remote\tauto'
+					]
+				},
+				lastReload: { old: '3871', new: '4127', at: now - 1800, residue: 1 }
+			};
+		}
+
+		var data;
+		function load() {
+			try {
+				var raw = window.localStorage.getItem(MOCK_KEY);
+				if (raw) {
+					var parsed = JSON.parse(raw);
+					if (parsed && parsed.v === 5) return parsed;
+				}
+			} catch (e) { /* file:// storage may be blocked by host */ }
+			var fresh = seed();
+			try { window.localStorage.setItem(MOCK_KEY, JSON.stringify(fresh)); } catch (e2) {}
+			return fresh;
+		}
+		data = load();
+		function save() {
+			try { window.localStorage.setItem(MOCK_KEY, JSON.stringify(data)); } catch (e) {}
+		}
+
+		function ok(text) { return { errno: 0, stdout: Array.isArray(text) ? text.join('\n') + '\n' : String(text == null ? '' : text), stderr: '' }; }
+		function err(code) { return { errno: 2, stdout: '', stderr: 'error=' + code + '\n' }; }
+		function split(cmd) {
+			var out = [], cur = '', quoted = false, has = false;
+			for (var i = 0; i < cmd.length; i++) {
+				var ch = cmd.charAt(i);
+				if (quoted) {
+					if (ch === "'") quoted = false;
+					else cur += ch;
+					has = true;
+				} else if (ch === "'") {
+					quoted = true;
+					has = true;
+				} else if (ch === '\\' && i + 1 < cmd.length) {
+					cur += cmd.charAt(++i);
+					has = true;
+				} else if (/\s/.test(ch)) {
+					if (has) { out.push(cur); cur = ''; has = false; }
+				} else {
+					cur += ch;
+					has = true;
+				}
+			}
+			if (has) out.push(cur);
+			return out;
+		}
+		function nowSec() { return Math.floor(Date.now() / 1000); }
+		function isLocked(pkg) { return LOCKED.indexOf(pkg) >= 0; }
+		function newPid() { return 4000 + Math.floor(Math.random() * 5000); }
+		function addDetail(ts, source, msg) { data.logs.detail.push(ts + '\t[' + source + ']\t' + msg); trim(); }
+		function addSimple(ts, source, msg) { data.logs.simple.push(ts + '\t[' + source + ']\t' + msg); trim(); }
+		function addCleaned(ts, p, freed, match, source) {
+			data.logs.cleaned.push([ts, p.pid, p.uid, p.name, freed, match, source].join('\t'));
+			trim();
+		}
+		function trim() {
+			['detail', 'simple', 'cleaned'].forEach(function (k) {
+				if (data.logs[k].length > 500) data.logs[k] = data.logs[k].slice(-500);
+			});
+		}
+		function activeRules() { return data.rules.filter(function (r) { return r.enabled; }); }
+		function ruleMatch(p) {
+			if (p.protected) return null;
+			var list = activeRules();
+			for (var i = 0; i < list.length; i++) {
+				var r = list[i];
+				if (p.isMain && r.main === false) continue;
+				if (!p.isMain && r.child === false) continue;
+				if (r.mode === 'exact' && p.name === r.name) return 'rule:' + r.name;
+			}
+			for (var j = 0; j < list.length; j++) {
+				var f = list[j];
+				if (p.isMain && f.main === false) continue;
+				if (!p.isMain && f.child === false) continue;
+				if (f.mode === 'fuzzy' && p.name.indexOf(f.name) >= 0) return 'rule:' + f.name + ' (模糊)';
+			}
+			return null;
+		}
+		function baseOf(name) { var i = name.indexOf(':'); return i < 0 ? name : name.slice(0, i); }
+		function appMatch(p) {
+			if (p.protected) return null;
+			var pkg = baseOf(p.name);
+			var f = data.apps[pkg];
+			if (!f) return null;
+			if (p.isMain && !f.main) return null;
+			if (!p.isMain && !f.child) return null;
+			return 'app:' + pkg;
+		}
+		function resolveMatch(p, mode, target, mainFlag, childFlag) {
+			if (mode === 'all') return ruleMatch(p) || appMatch(p);
+			if (mode === 'apps') return appMatch(p);
+			if (mode === 'app') {
+				if (baseOf(p.name) !== target) return null;
+				if (p.isMain && !mainFlag) return null;
+				if (!p.isMain && !childFlag) return null;
+				return 'app:' + target;
+			}
+			return null;
+		}
+		function runClean(source, mode, target, mainFlag, childFlag) {
+			var ts = stamp(nowSec());
+			var survivors = [], killed = 0, freed = 0;
+			var before = data.processes.length;
+			data.processes.forEach(function (p) {
+				var match = resolveMatch(p, mode, target, mainFlag, childFlag);
+				if (!match) { survivors.push(p); return; }
+				var fk = 20480 + ((p.pid * 137) % 9) * 4096;
+				killed++;
+				freed += fk;
+				addDetail(ts, source, 'KILL pid=' + p.pid + ' uid=' + p.uid + ' name=' + p.name + ' match=' + match + ' freed_kb=' + fk);
+				addCleaned(ts, p, fk, match, source);
+			});
+			data.processes = survivors;
+			var now = nowSec();
+			data.lastPoll = now;
+			if (killed || source !== 'auto') {
+				data.lastClean = now;
+				data.lastSource = source;
+			}
+			if (data.today !== todayStr()) {
+				data.today = todayStr(); data.todayKills = 0; data.todayFreed = 0; data.todayPasses = 0;
+			}
+			data.todayKills += killed; data.todayFreed += freed; data.todayPasses++; data.totalKills += killed;
+			addDetail(ts, source, 'PASS mode=' + mode + ' scanned=' + before + ' killed=' + killed + ' freed_kb=' + freed + ' duration=0s truncated=0');
+			if (killed || source !== 'auto') addSimple(ts, source, '清理 ' + killed + ' 个进程 · 释放 ' + (freed / 1024).toFixed(1) + ' MB');
+			save();
+			return { ok: 1, killed: killed, freed_kb: freed, scanned: before, duration: 0 };
+		}
+		function statusLines() {
+			var now = nowSec();
+			if (data.today !== todayStr()) {
+				data.today = todayStr(); data.todayKills = 0; data.todayFreed = 0; data.todayPasses = 0;
+			}
+			var interval = data.mode === 'balanced' ? POLL_BALANCED : POLL_SAVER;
+			var appTotal = Object.keys(data.apps).length;
+			var appEnabled = Object.keys(data.apps).filter(function (pkg) { return data.apps[pkg].enabled !== false; }).length;
+			return [
+				'version=' + MODULE_VERSION, 'enabled=' + (data.enabled ? 1 : 0), 'mode=' + data.mode, 'poll_interval=' + interval,
+				'off_interval=1800', 'pulse_seconds=5', 'running=' + (data.running ? 1 : 0), 'pid=' + (data.running ? data.pid : ''),
+				'watcher=' + (data.running && data.enabled && data.screen === 'off' ? 1 : 0), 'screen=' + (data.screen || 'on'), 'phase=' + (data.phase || 'idle'),
+				'runtime_sec=' + (data.running ? Math.max(0, now - data.started_at) : 0), 'started_at=' + data.started_at,
+				'today=' + data.today, 'today_kills=' + data.todayKills, 'today_freed_kb=' + data.todayFreed,
+				'today_passes=' + data.todayPasses, 'total_kills=' + data.totalKills,
+				'rules_total=' + data.rules.length, 'rules_active=' + activeRules().length,
+				'apps_selected=' + appTotal, 'apps_enabled=' + appEnabled,
+				'last_poll=' + data.lastPoll, 'last_clean=' + data.lastClean, 'last_source=' + (data.lastSource || ''),
+				'daemon_rss_kb=' + (data.running ? 2184 : 0), 'daemon_cpu_ticks=' + (data.running ? 3 : 0),
+				'last_reload_at=' + (data.lastReload ? data.lastReload.at : 0),
+				'last_reload_old=' + (data.lastReload ? data.lastReload.old : ''),
+				'last_reload_new=' + (data.lastReload ? data.lastReload.new : ''),
+				'last_reload_residue=' + (data.lastReload ? data.lastReload.residue : 0),
+				'now=' + now
+			];
+		}
+		function ruleById(id) { for (var i = 0; i < data.rules.length; i++) if (data.rules[i].id === id) return i; return -1; }
+		function validPkg(pkg) { return /^[A-Za-z][A-Za-z0-9_.]*\.[A-Za-z0-9_.]+$/.test(pkg) && pkg.indexOf('..') < 0; }
+		function validRule(name, mode) {
+			return typeof name === 'string' && name.length > 0 && !/[\x00-\x1f\x7f]/.test(name);
+		}
+		function doctorLines() {
+			return [
+				'version=' + MODULE_VERSION, 'module_dir=/data/adb/modules/process_sentinel', 'data_dir=/data/adb/process_sentinel',
+				'android=15', 'sdk=35', 'abi=arm64-v8a', 'kernel=6.6-demo', 'manager=KernelSU',
+				'inotifyd=1', 'backlight=/sys/class/leds/lcd-backlight/brightness', 'backlight_ok=1',
+				'screen_source=property', 'data_writable=1', 'watchdog=' + (data.running ? 1 : 0),
+				'watcher=' + (data.running && data.enabled && data.screen === 'off' ? 1 : 0), 'last_daemon_error='
+			];
+		}
+		function exec(cmd) {
+			var tk = split(cmd);
+			if (tk[0] !== PCTL) return err('unknown-command');
+			var c = tk[1] || 'status', a = tk.slice(2);
+			var now = nowSec(), ts = stamp(now);
+			if (c === 'status') return ok(statusLines());
+			if (c === 'yield') return ok('');
+			if (c === 'processes') {
+				var appsOnly = a[0] === 'apps';
+				return ok(data.processes.filter(function (p) {
+					if (!appsOnly) return true;
+					if (!p.name || p.name.charAt(0) === '/') return false;
+					return p.name.split(':')[0].indexOf('.') >= 0;
+				}).map(function (p) { return [p.pid, p.uid, p.isMain ? 1 : 0, p.name, p.protected ? 1 : 0].join('\t'); }));
+			}
+			if (c === 'apps') {
+				var lines = data.installed.map(function (app) { return ['installed', app.pkg, app.type, isLocked(app.pkg) ? 1 : 0].join('\t'); });
+				Object.keys(data.apps).forEach(function (pkg) {
+					var f = data.apps[pkg];
+					lines.push(['selected', pkg, f.main ? 1 : 0, f.child ? 1 : 0, f.enabled === false ? 0 : 1].join('\t'));
+				});
+				return ok(lines);
+			}
+			if (c === 'rules') return ok(data.rules.map(function (r) { return [r.id, r.enabled ? 1 : 0, r.mode, r.name, r.main === false ? 0 : 1, r.child === false ? 0 : 1].join('\t'); }));
+			if (c === 'rule-add') {
+				var mode = a[0], name = a[1] || '', rMain = a[2] === '0' ? 0 : 1, rChild = a[3] === '0' ? 0 : 1;
+				if (mode !== 'exact' && mode !== 'fuzzy') return err('invalid-mode');
+				if (!validRule(name, mode)) return err('invalid-name');
+				if (!rMain && !rChild) return err('min-one');
+				if (data.rules.some(function (r) { return r.name === name; })) return err('duplicate');
+				var id = 'r' + now + data.rules.length;
+				data.rules.push({ id: id, enabled: true, mode: mode, name: name, main: !!rMain, child: !!rChild });
+				addDetail(ts, 'config', 'RULE ADD id=' + id + ' mode=' + mode + ' main=' + rMain + ' child=' + rChild + ' name=' + name); save();
+				return ok(['ok=1', 'id=' + id]);
+			}
+			if (c === 'rule-toggle' || c === 'rule-delete') {
+				var idx = ruleById(a[0] || '');
+				if (idx < 0) return err('not-found');
+				if (c === 'rule-toggle') {
+					data.rules[idx].enabled = a[1] === '1';
+					addDetail(ts, 'config', 'RULE TOGGLE id=' + a[0] + ' enabled=' + a[1]);
+				} else {
+					data.rules.splice(idx, 1);
+					addDetail(ts, 'config', 'RULE DELETE id=' + a[0]);
+				}
+				save(); return ok('ok=1');
+			}
+			if (c === 'rule-scope') {
+				var sidx = ruleById(a[0] || '');
+				if (sidx < 0) return err('not-found');
+				var sm = a[1] === '1', sc = a[2] === '1';
+				if (!sm && !sc) return err('min-one');
+				data.rules[sidx].main = sm;
+				data.rules[sidx].child = sc;
+				addDetail(ts, 'config', 'RULE SCOPE id=' + a[0] + ' main=' + (sm ? 1 : 0) + ' child=' + (sc ? 1 : 0));
+				save(); return ok('ok=1');
+			}
+			if (c === 'rules-reset') {
+				data.rules = defaultRules();
+				addDetail(ts, 'config', 'RULES RESET total=' + data.rules.length + ' active=5'); save();
+				return ok(['ok=1', 'total=' + data.rules.length, 'active=5', 'backup=/data/adb/process_sentinel/backups/powerclean-reset-demo.json']);
+			}
+			if (c === 'rules-clear') {
+				data.rules = [];
+				addDetail(ts, 'config', 'RULES CLEAR total=0 active=0'); save();
+				return ok(['ok=1', 'total=0', 'active=0', 'backup=/data/adb/process_sentinel/backups/powerclean-clear-demo.json', 'sdcard=/sdcard/Download/ProcessSentinel/powerclean-clear-demo.json']);
+			}
+			if (c === 'app-set') {
+				var pkg = a[0], en = a[1], m = a[2], ch = a[3], enabledArg = a[4];
+				if (!validPkg(pkg)) return err('invalid-package');
+				if (enabledArg !== undefined && enabledArg !== '0' && enabledArg !== '1') return err('invalid-enabled');
+				if (en === '1' && isLocked(pkg)) return err('protected-app');
+				if (en === '1' && m !== '1' && ch !== '1') return err('min-one');
+				if (en === '1') {
+					var existing = data.apps[pkg];
+					var enabled = enabledArg === undefined ? (existing ? existing.enabled !== false : true) : enabledArg === '1';
+					data.apps[pkg] = { main: m === '1', child: ch === '1', enabled: enabled };
+				} else delete data.apps[pkg];
+				addDetail(ts, 'config', 'APP SET package=' + pkg + ' selected=' + en + ' enabled=' + (enabledArg === undefined ? '1' : enabledArg) + ' main=' + m + ' child=' + ch); save();
+				return ok('ok=1');
+			}
+			if (c === 'app-enable') {
+				var apkg = a[0], aen = a[1];
+				if (!validPkg(apkg)) return err('invalid-package');
+				if (aen !== '0' && aen !== '1') return err('invalid-enabled');
+				if (!data.apps[apkg]) return err('not-found');
+				data.apps[apkg].enabled = aen === '1';
+				addDetail(ts, 'config', 'APP ENABLE package=' + apkg + ' enabled=' + aen); save();
+				return ok('ok=1');
+			}
+			if (c === 'set') {
+				var key = a[0], val = a[1];
+				if (key === 'enabled') {
+					data.enabled = val === '1';
+					if (!data.enabled) { data.running = false; data.phase = 'idle'; data.screen = 'unknown'; }
+					else if (!data.running) { data.running = true; data.pid = newPid(); data.started_at = now; data.phase = 'active'; data.screen = 'on'; }
+					addDetail(ts, 'config', 'MASTER enabled=' + val);
+				} else if (key === 'mode') {
+					if (val !== 'saver' && val !== 'balanced') return err('invalid-mode');
+					data.mode = val; addDetail(ts, 'config', 'MODE mode=' + val + ' interval=' + (val === 'balanced' ? POLL_BALANCED : POLL_SAVER));
+				} else return err('invalid-key');
+				save(); return ok(['ok=1', key + '=' + val, 'running=' + (data.running ? 1 : 0), 'pid=' + (data.running ? data.pid : '')]);
+			}
+			if (c === 'start') { if (!data.enabled) return err('disabled'); data.running = true; data.pid = newPid(); data.started_at = now; data.phase = 'active'; save(); return ok(['ok=1', 'pid=' + data.pid]); }
+			if (c === 'stop') { var old = data.pid; data.running = false; data.phase = 'idle'; save(); return ok(['ok=1', 'old_pid=' + old, 'residue=1']); }
+			if (c === 'reload') {
+				var oldPid = data.pid || '';
+				var nextPid = '';
+				if (data.enabled) { data.running = true; nextPid = newPid(); if (nextPid === oldPid) nextPid++; data.pid = nextPid; data.started_at = now; data.phase = 'active'; data.screen = 'on'; }
+				else { data.running = false; nextPid = ''; }
+				data.lastReload = { old: String(oldPid), new: String(nextPid), at: now, residue: 1 };
+				addDetail(ts, 'watcher', 'HOT RELOAD old=' + oldPid + ' new=' + nextPid + ' residue=1 enabled=' + (data.enabled ? 1 : 0));
+				addSimple(ts, 'watcher', '热重载：' + oldPid + ' → ' + (nextPid || '已停用') + ' · 清理残留 1');
+				save(); return ok(['ok=1', 'old_pid=' + oldPid, 'new_pid=' + nextPid, 'residue=1', 'enabled=' + (data.enabled ? 1 : 0)]);
+			}
+			if (c === 'clean-now') {
+				var r1 = runClean('manual', 'all');
+				return ok(['ok=1', 'killed=' + r1.killed, 'freed_kb=' + r1.freed_kb, 'scanned=' + r1.scanned, 'duration=0']);
+			}
+			if (c === 'clean-apps') {
+				var r2 = runClean('manual-apps', 'apps');
+				return ok(['ok=1', 'killed=' + r2.killed, 'freed_kb=' + r2.freed_kb, 'scanned=' + r2.scanned, 'duration=0']);
+			}
+			if (c === 'clean-app') {
+				var r3 = runClean('manual-app', 'app', a[0], a[1] === '1', a[2] === '1');
+				return ok(['ok=1', 'killed=' + r3.killed, 'freed_kb=' + r3.freed_kb, 'scanned=' + r3.scanned, 'duration=0']);
+			}
+			if (c === 'clean-pid') {
+				var pid = toInt(a[0], -1), wantUid = a[1], pos = -1;
+				for (var k = 0; k < data.processes.length; k++) if (data.processes[k].pid === pid) { pos = k; break; }
+				if (pos < 0) return err('gone');
+				var p = data.processes[pos];
+				if (p.protected) return err('protected');
+				if (wantUid && String(p.uid) !== String(wantUid)) return err('uid-mismatch');
+				var fk = 20480 + ((p.pid * 137) % 9) * 4096;
+				data.processes.splice(pos, 1);
+				if (data.today !== todayStr()) { data.today = todayStr(); data.todayKills = 0; data.todayFreed = 0; data.todayPasses = 0; }
+				data.todayKills++; data.todayFreed += fk; data.todayPasses++; data.totalKills++;
+				data.lastClean = now; data.lastSource = 'pid'; data.lastPoll = now;
+				addDetail(ts, 'pid', 'KILL pid=' + p.pid + ' uid=' + p.uid + ' name=' + p.name + ' match=pid:' + p.pid + ' freed_kb=' + fk);
+				addCleaned(ts, p, fk, 'pid:' + p.pid, 'pid');
+				addSimple(ts, 'pid', '清理 PID ' + p.pid + '（' + p.name + '）· 释放 ' + (fk / 1024).toFixed(1) + ' MB');
+				save(); return ok(['ok=1', 'killed=1', 'freed_kb=' + fk]);
+			}
+			if (c === 'backup') {
+				var name = 'powerclean-manual-demo.json';
+				addDetail(ts, 'config', 'BACKUP path=/data/adb/process_sentinel/backups/' + name + ' sdcard=/sdcard/Download/ProcessSentinel/' + name);
+				save();
+				return ok(['ok=1', 'path=/data/adb/process_sentinel/backups/' + name, 'sdcard=/sdcard/Download/ProcessSentinel/' + name]);
+			}
+			if (c === 'export-logs') {
+				var ename = 'process_sentinel-logs-demo.txt';
+				addDetail(ts, 'config', 'LOG EXPORT path=/data/adb/process_sentinel/backups/' + ename + ' sdcard=/sdcard/Download/ProcessSentinel/' + ename);
+				save();
+				return ok(['ok=1', 'path=/data/adb/process_sentinel/backups/' + ename, 'sdcard=/sdcard/Download/ProcessSentinel/' + ename,
+					'detail_bytes=' + (data.logs.detail.join('\n').length), 'simple_bytes=' + (data.logs.simple.join('\n').length),
+					'cleaned_bytes=' + (data.logs.cleaned.join('\n').length)]);
+			}
+			if (c === 'doctor') return ok(doctorLines());
+			if (c === 'logs') {
+				var type = a[0] || 'detail', n = toInt(a[1], 300);
+				var arr = data.logs[type] || [];
+				return ok(arr.slice(-n));
+			}
+			return err('unknown-command');
+		}
+
+		return {
+			exec: exec,
+			labels: function () { return LABELS; },
+			reset: function () { data = seed(); save(); }
+		};
+	})();
+
+	/* ------------------------------------------------------------------ */
+	/* Root bridge                                                         */
+	/* ------------------------------------------------------------------ */
+
+	var Native = {
+		available: !!(window.ksu && typeof window.ksu.exec === 'function'),
+		pm: null
+	};
+
+	function bridgeExec(command) {
+		return new Promise(function (resolve, reject) {
+			var name = '_ps_cb_' + Date.now() + '_' + Math.floor(Math.random() * 1000000);
+			var settled = false;
+			var guard = null;
+			function cleanup() {
+				try { delete window[name]; } catch (e) { window[name] = undefined; }
+				if (guard) clearTimeout(guard);
+			}
+			function finish(errno, stdout, stderr) {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				if (errno && typeof errno === 'object') {
+					resolve({ errno: toInt(errno.errno, 0), stdout: String(errno.stdout || ''), stderr: String(errno.stderr || '') });
+				} else if (typeof errno === 'string' && stdout === undefined) {
+					resolve({ errno: 0, stdout: errno, stderr: '' });
+				} else {
+					resolve({ errno: toInt(errno, 0), stdout: stdout == null ? '' : String(stdout), stderr: stderr == null ? '' : String(stderr) });
+				}
+			}
+			function absorb(ret) {
+				if (!ret) return;
+				if (typeof ret === 'string') { finish(0, ret, ''); return; }
+				if (typeof ret.then === 'function') {
+					ret.then(function (res) {
+						if (typeof res === 'string') finish(0, res, '');
+						else if (res && typeof res === 'object') finish(res.errno, res.stdout, res.stderr);
+					}).catch(function (e) { if (!settled) { settled = true; cleanup(); reject(e); } });
+					return;
+				}
+				if (typeof ret === 'object' && ('stdout' in ret || 'errno' in ret)) finish(ret.errno, ret.stdout, ret.stderr);
+			}
+			window[name] = finish;
+			guard = setTimeout(function () {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				var e = new Error('bridge-timeout');
+				e.code = 'bridge-timeout';
+				reject(e);
+			}, 30000);
+			var launched = false;
+			var lastErr = null;
+			try {
+				absorb(window.ksu.exec(command, '{}', name));
+				launched = true;
+			} catch (e1) { lastErr = e1; }
+			if (!launched) {
+				try {
+					absorb(window.ksu.exec(command, name));
+					launched = true;
+				} catch (e2) { lastErr = e2; }
+			}
+			if (!launched) {
+				settled = true;
+				cleanup();
+				var ee = new Error('bridge-unavailable');
+				ee.code = 'bridge-unavailable';
+				reject(ee);
+			}
+		});
+	}
+
+	function rawExec(command) {
+		if (Native.available) return bridgeExec(command);
+		try {
+			return Promise.resolve(Mock.exec(command));
+		} catch (e) {
+			return Promise.reject(e);
+		}
+	}
+
+	function api() {
+		var command = pct.apply(null, arguments);
+		return rawExec(command).then(function (res) {
+			if (res.errno !== 0) {
+				var m = /error=([^\s]+)/.exec((res.stderr || '') + '\n' + (res.stdout || ''));
+				var code = m ? m[1] : 'command-failed';
+				var e = new Error(code);
+				e.code = code;
+				throw e;
+			}
+			return res.stdout || '';
+		});
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Page state                                                          */
+	/* ------------------------------------------------------------------ */
+
+	var S = {
+		native: false,
+		ready: false,
+		page: 'apps',
+		status: null,
+		statusAt: 0,
+		connected: false,
+		installed: [],
+		selected: new Map(),
+		processes: [],
+		procSig: '',
+		labels: new Map(),
+		labelsLoaded: false,
+		labelsAsked: {},
+		labelsUnavailable: false,
+		labelTimer: null,
+		canIcons: false,
+		appsLoaded: false,
+		rules: [],
+		rulesLoaded: false,
+		ruleMode: 'exact',
+		appFilter: 'all',
+		appQuery: '',
+		appLimit: PAGE_SIZE,
+		logTab: 'detail',
+		logs: { detail: [], simple: [], cleaned: [] },
+		logsLoaded: { detail: false, simple: false, cleaned: false },
+		logSig: { detail: '', simple: '', cleaned: '' },
+		logShown: '',
+		logAt: 0,
+		doctor: null,
+		sheet: null,
+		selfcheck: { loading: false, error: '', at: 0 },
+		pickQuery: '',
+		pendingApps: {},
+		pendingRule: {},
+		pendingMode: false,
+		fetch: { status: false, apps: false, processes: false, rules: false, logs: false, labels: false },
+		toastTimer: null,
+		searchTimer: null,
+		dialogConfirm: null,
+		reloading: false
+	};
+
+	try {
+		var savedPage = window.localStorage.getItem('process_sentinel_page');
+		if (savedPage === 'apps' || savedPage === 'rules' || savedPage === 'logs') S.page = savedPage;
+	} catch (e) { /* ignore storage restrictions */ }
+	try {
+		var cachedLabels = JSON.parse(window.localStorage.getItem(LABEL_CACHE_KEY) || '{}');
+		if (cachedLabels && typeof cachedLabels === 'object') {
+			Object.keys(cachedLabels).forEach(function (pkg) {
+				if (cachedLabels[pkg]) S.labels.set(pkg, String(cachedLabels[pkg]));
+			});
+		}
+	} catch (e2) { /* labels are optional */ }
+
+	function setText(id, text) {
+		var el = document.getElementById(id);
+		if (el && el.textContent !== String(text)) el.textContent = String(text);
+	}
+
+	function setLiveChip(text, tone) {
+		var chip = $('#liveChip');
+		var label = $('#liveText');
+		if (!chip || !label) return;
+		label.textContent = text;
+		chip.classList.remove('on', 'off', 'warn', 'neutral');
+		if (tone) chip.classList.add(tone);
+	}
+
+	function applyStatus(st) {
+		S.status = st;
+		var enabled = st.enabled === '1';
+		var running = st.running === '1';
+		var mode = st.mode === 'balanced' ? 'balanced' : 'saver';
+		var interval = toInt(st.poll_interval, mode === 'balanced' ? POLL_BALANCED : POLL_SAVER);
+		var offInterval = toInt(st.off_interval, 1800);
+		var pulse = toInt(st.pulse_seconds, 5);
+		var screen = st.screen || 'unknown';
+		var phase = st.phase || 'idle';
+
+		var master = $('#masterSwitch');
+		if (master) master.checked = enabled;
+
+		var liveText = '已暂停';
+		var liveTone = 'off';
+		if (enabled && running) {
+			liveTone = 'on';
+			if (phase === 'pulse') liveText = '脉冲清理';
+			else if (screen === 'off' && phase === 'sleep') liveText = '息屏休眠';
+			else liveText = '运行中';
+		} else if (enabled) {
+			liveText = '待启动';
+			liveTone = 'warn';
+		}
+		setLiveChip(liveText, liveTone);
+
+		var masterSub = '自动清理已暂停，手动清理仍可用';
+		if (enabled && running) {
+			masterSub = 'PID ' + (st.pid || '—') + ' · ' + (MODE_LABEL[mode] || mode) + ' · ' + interval + ' 秒轮询';
+		} else if (enabled) {
+			masterSub = '总开关已开启，等待看门狗启动';
+		}
+		setText('masterSub', masterSub);
+
+		$$('#modeSegment .mode-btn').forEach(function (btn) {
+			btn.setAttribute('aria-pressed', btn.getAttribute('data-mode') === mode ? 'true' : 'false');
+		});
+		setText('saverHint', '亮屏每 ' + (mode === 'saver' ? interval : POLL_SAVER) + ' 秒');
+		setText('balancedHint', '亮屏每 ' + (mode === 'balanced' ? interval : POLL_BALANCED) + ' 秒');
+		var offMinutes = offInterval >= 60 ? Math.round(offInterval / 60) : offInterval;
+		var offUnit = offInterval >= 60 ? ' 分钟' : ' 秒';
+		setText('scheduleText', (screen === 'off' && running ? '当前息屏休眠 · ' : '息屏休眠 · ') +
+			'每 ' + offMinutes + offUnit + '最多唤醒 ' + pulse + ' 秒');
+
+		var kills = toInt(st.today_kills, 0);
+		var freed = toInt(st.today_freed_kb, 0);
+		var rulesActive = toInt(st.rules_active, 0);
+		var rulesTotal = toInt(st.rules_total, 0);
+		setText('metricKills', kills);
+		setText('metricKillsSub', '已释放 ' + fmtKB(freed));
+		setText('metricRules', rulesActive);
+		setText('metricRulesTotal', '/ ' + rulesTotal);
+		setText('metricRulesSub', '已启用 / 全部');
+		setText('metricRuntimeSub', running ? 'PID ' + (st.pid || '—') : (enabled ? '看门狗待启动' : '总开关已关闭'));
+		setText('selfcheckUpdated', '最近同步 ' + fmtClock(S.statusAt / 1000) + ' · 每 3 秒自动刷新');
+
+		var res = '看门狗未运行 · 等待启动';
+		if (running) {
+			var cpu = toInt(st.daemon_cpu_ticks, 0) / 100;
+			res = '看门狗 ' + (toInt(st.daemon_rss_kb, 0) ? fmtKB(st.daemon_rss_kb) : '—') +
+				' 内存 · CPU 累计 ' + cpu.toFixed(2) + ' s';
+		}
+		setText('resourceLine', res);
+		tickRuntime();
+	}
+
+	function tickRuntime() {
+		var st = S.status;
+		if (!st) return;
+		var sec = toInt(st.runtime_sec, 0);
+		if (st.running === '1' && S.statusAt) {
+			sec += Math.max(0, Math.floor((Date.now() - S.statusAt) / 1000));
+		}
+		setText('metricRuntime', fmtRuntime(sec));
+	}
+
+	function refreshStatus(quiet) {
+		if (S.fetch.status) return Promise.resolve();
+		S.fetch.status = true;
+		return api('status').then(function (text) {
+			S.statusAt = Date.now();
+			S.connected = true;
+			applyStatus(parseKV(text));
+		}).catch(function (e) {
+			S.connected = false;
+			if (S.native) setLiveChip('连接异常', 'warn');
+			if (!quiet) toastError(e);
+		}).then(function () { S.fetch.status = false; });
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Data parsing                                                        */
+	/* ------------------------------------------------------------------ */
+
+	function applyAppsText(text) {
+		var installed = [];
+		var selected = new Map();
+		String(text || '').split(/\r?\n/).forEach(function (line) {
+			if (!line) return;
+			var p = line.split('\t');
+			if (p[0] === 'installed' && p[1]) {
+				installed.push({ pkg: p[1], type: p[2] === 'user' ? 'user' : 'system', locked: p[3] === '1' });
+			} else if (p[0] === 'selected' && p[1]) {
+				selected.set(p[1], { main: p[2] === '1', child: p[3] === '1', enabled: p[4] !== '0' });
+			}
+		});
+		S.installed = installed;
+		S.selected = selected;
+		S.appsLoaded = true;
+	}
+
+	function applyProcessesText(text) {
+		var out = [];
+		var sig = String(text || '');
+		String(text || '').split(/\r?\n/).forEach(function (line) {
+			if (!line) return;
+			var p = line.split('\t');
+			if (p.length < 5) return;
+			var name = p[3] || '';
+			var base = name.indexOf(':') >= 0 ? name.slice(0, name.indexOf(':')) : name;
+			out.push({
+				pid: toInt(p[0], 0), uid: toInt(p[1], 0), isMain: p[2] === '1',
+				name: name, base: base, protectedFlag: p[4] === '1'
+			});
+		});
+		S.processes = out;
+		var changed = sig !== S.procSig;
+		S.procSig = sig;
+		return changed;
+	}
+
+	function applyRulesText(text) {
+		var out = [];
+		String(text || '').split(/\r?\n/).forEach(function (line) {
+			if (!line) return;
+			var p = line.split('\t');
+			if (p.length < 4) return;
+			out.push({
+				id: p[0], enabled: p[1] === '1', mode: p[2] === 'fuzzy' ? 'fuzzy' : 'exact', name: p[3],
+				main: p[4] === undefined || p[4] === '' ? true : p[4] === '1',
+				child: p[5] === undefined || p[5] === '' ? true : p[5] === '1'
+			});
+		});
+		S.rules = out;
+		S.rulesLoaded = true;
+	}
+
+	function saveLabelCache() {
+		var obj = {};
+		S.labels.forEach(function (label, pkg) { obj[pkg] = label; });
+		try { window.localStorage.setItem(LABEL_CACHE_KEY, JSON.stringify(obj)); } catch (e) {}
+	}
+
+	function nativeLabelGetter() {
+		var ksu = window.ksu;
+		if (!ksu) return null;
+		try {
+			var pm = typeof ksu.pm === 'function' ? ksu.pm() : ksu.pm;
+			if (pm && typeof pm.getPackagesInfo === 'function') {
+				return { modern: true, get: function (chunk) { return pm.getPackagesInfo(JSON.stringify(chunk)); } };
+			}
+		} catch (e1) { /* older manager */ }
+		if (typeof ksu.getPackagesInfo === 'function') {
+			return { modern: false, get: function (chunk) { return ksu.getPackagesInfo(JSON.stringify(chunk)); } };
+		}
+		return null;
+	}
+
+	// Labels are optional cosmetics. They used to be loaded synchronously for
+	// every installed package before the first paint, which could block the
+	// WebView's JS thread for seconds. Now only the visible (plus selected)
+	// packages are requested, in small delayed batches, with a local cache.
+	function loadLabels() {
+		if (!S.native) {
+			if (!S.labelsLoaded) {
+				S.labels = new Map(Object.keys(Mock.labels()).map(function (k) { return [k, Mock.labels()[k]]; }));
+				S.labelsLoaded = true;
+			}
+			return Promise.resolve();
+		}
+		if (S.fetch.labels) return S.fetch.labels;
+		if (S.labelsUnavailable) return Promise.resolve();
+		var api = nativeLabelGetter();
+		if (!api) {
+			S.labelsUnavailable = true;
+			S.labelsLoaded = true;
+			return Promise.resolve();
+		}
+		S.canIcons = api.modern;
+		var wanted = [];
+		function want(pkg) {
+			if (!pkg || S.labels.has(pkg) || S.labelsAsked[pkg]) return;
+			S.labelsAsked[pkg] = true;
+			wanted.push(pkg);
+		}
+		if (S.appsLoaded) {
+			getVisibleApps().slice(0, Math.max(S.appLimit, 40)).forEach(function (a) { want(a.pkg); });
+		}
+		S.selected.forEach(function (_flags, pkg) { want(pkg); });
+		wanted = wanted.slice(0, 64);
+		if (!wanted.length) {
+			S.labelsLoaded = true;
+			return Promise.resolve();
+		}
+		S.fetch.labels = new Promise(function (resolve) {
+			setTimeout(function () {
+				var res;
+				try { res = api.get(wanted); } catch (e1) { res = null; }
+				Promise.resolve(res).then(function (value) {
+					if (typeof value === 'string') value = JSON.parse(value);
+					if (!Array.isArray(value)) throw new Error('labels');
+					value.forEach(function (info) {
+						if (info && info.packageName && info.appLabel && !info.error) {
+							S.labels.set(info.packageName, String(info.appLabel));
+						}
+					});
+					saveLabelCache();
+					S.labelsLoaded = true;
+				}).catch(function () {
+					S.labelsUnavailable = true;
+					wanted.forEach(function (pkg) { delete S.labelsAsked[pkg]; });
+				}).then(function () {
+					S.fetch.labels = null;
+					if (S.page === 'apps') renderAppList(true);
+					renderRuleApps();
+					resolve();
+					if (!S.labelsUnavailable) ensureLabelsForVisible(200);
+				});
+			}, 40);
+		});
+		return S.fetch.labels;
+	}
+
+	function ensureLabelsForVisible(delay) {
+		if (S.labelsUnavailable) return;
+		if (!S.native) {
+			if (!S.labelsLoaded) {
+				loadLabels().then(function () {
+					if (S.page === 'apps') renderAppList(true);
+					renderRuleApps();
+				});
+			}
+			return;
+		}
+		if (S.labelTimer) clearTimeout(S.labelTimer);
+		S.labelTimer = setTimeout(function () {
+			S.labelTimer = null;
+			loadLabels();
+		}, delay == null ? 120 : delay);
+	}
+
+	function loadAppsAndProcesses(showErrors) {
+		if (S.fetch.apps) return Promise.resolve();
+		S.fetch.apps = true;
+		return Promise.all([api('apps'), api('processes', 'apps')]).then(function (res) {
+			applyAppsText(res[0]);
+			applyProcessesText(res[1]);
+			renderAppList();
+			renderRuleApps();
+			ensureLabelsForVisible(160);
+		}).catch(function (e) {
+			if (showErrors) toastError(e);
+		}).then(function () { S.fetch.apps = false; });
+	}
+
+	function refreshProcesses(quiet, allProcesses) {
+		if (S.fetch.processes) return Promise.resolve();
+		S.fetch.processes = true;
+		return api('processes', allProcesses ? 'all' : 'apps').then(function (text) {
+			if (applyProcessesText(text)) {
+				if (S.page === 'apps') renderAppList(true);
+				if (S.sheet && S.sheet.type === 'app') renderSheet(true);
+				renderRuleApps();
+			}
+		}).catch(function (e) {
+			if (!quiet) toastError(e);
+		}).then(function () { S.fetch.processes = false; });
+	}
+
+	function loadRules(quiet) {
+		if (S.fetch.rules) return Promise.resolve();
+		S.fetch.rules = true;
+		return api('rules').then(function (text) {
+			applyRulesText(text);
+			renderRules();
+			renderRuleApps();
+		}).catch(function (e) {
+			if (!quiet) toastError(e);
+		}).then(function () { S.fetch.rules = false; });
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* App list rendering                                                  */
+	/* ------------------------------------------------------------------ */
+
+	var collator = (function () {
+		try { return new Intl.Collator('zh-Hans-CN', { sensitivity: 'base', numeric: true }); }
+		catch (e) { return { compare: function (a, b) { return a < b ? -1 : (a > b ? 1 : 0); } }; }
+	})();
+
+	function processGroups() {
+		var map = new Map();
+		S.processes.forEach(function (p) {
+			if (!map.has(p.base)) map.set(p.base, []);
+			map.get(p.base).push(p);
+		});
+		return map;
+	}
+
+	function hashHue(text) {
+		var h = 0;
+		for (var i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) % 360;
+		return h;
+	}
+
+	function appIconHtml(app, extraClass) {
+		var label = app.label || app.pkg || '';
+		var first = (label.replace(/\s+/g, '').charAt(0) || app.pkg.charAt(0) || '?').toUpperCase();
+		var hue = hashHue(app.pkg || label);
+		var style = '--icon-bg:hsl(' + hue + ' 72% 93%);--icon-fg:hsl(' + hue + ' 42% 34%)';
+		var img = '';
+		if (S.native && S.canIcons && app.pkg) {
+			img = '<img src="ksu://icon/' + encodeURIComponent(app.pkg) + '" alt="" loading="lazy">';
+		}
+		return '<span class="app-icon ' + (extraClass || '') + '" style="' + style + '" aria-hidden="true">' +
+			'<span>' + esc(first) + '</span>' + img + '</span>';
+	}
+
+	function appModeText(flags) {
+		if (!flags) return '';
+		if (flags.main && flags.child) return '主进程 + 子进程';
+		if (flags.main) return '仅主进程';
+		if (flags.child) return '仅子进程';
+		return '范围为空';
+	}
+
+	function effectiveMode(pkg) {
+		var f = S.selected.get(pkg);
+		if (!f) return null;
+		return { main: !!f.main, child: !!f.child };
+	}
+
+	function enabledAppRules() {
+		var n = 0;
+		S.selected.forEach(function (f) { if (f.enabled !== false) n++; });
+		return n;
+	}
+
+	function allKnownApps() {
+		var map = new Map();
+		S.installed.forEach(function (a) { map.set(a.pkg, a); });
+		S.selected.forEach(function (_flags, pkg) {
+			if (!map.has(pkg)) map.set(pkg, { pkg: pkg, type: 'missing', locked: false });
+		});
+		return Array.from(map.values());
+	}
+
+	function getVisibleApps() {
+		var groups = processGroups();
+		var q = S.appQuery.trim().toLowerCase();
+		var filter = S.appFilter;
+		var list = allKnownApps().map(function (a) {
+			var flags = S.selected.get(a.pkg) || null;
+			var label = S.labels.get(a.pkg) || a.pkg;
+			var running = groups.get(a.pkg) || [];
+			return {
+				pkg: a.pkg, type: a.type, locked: a.locked, label: label,
+				selected: !!flags, flags: flags, runningCount: running.length,
+				runningProtected: running.length > 0 && running.every(function (p) { return p.protectedFlag; })
+			};
+		}).filter(function (a) {
+			if (filter === 'selected' && !a.selected) return false;
+			if (filter === 'running' && a.runningCount === 0) return false;
+			if (filter === 'user' && a.type !== 'user') return false;
+			if (filter === 'system' && a.type !== 'system') return false;
+			if (q && a.label.toLowerCase().indexOf(q) < 0 && a.pkg.toLowerCase().indexOf(q) < 0) return false;
+			return true;
+		});
+		list.sort(function (a, b) {
+			if (filter === 'running' && a.runningCount !== b.runningCount) return b.runningCount - a.runningCount;
+			// Package order is stable while labels arrive asynchronously from
+			// the manager; label-based order would visibly reshuffle the list.
+			return a.pkg.localeCompare(b.pkg);
+		});
+		return list;
+	}
+
+	function emptyHtml(icon, title, desc) {
+		return '<div class="empty"><span class="empty-icon">' + ic(icon) + '</span><b>' + esc(title) + '</b><span>' + esc(desc) + '</span></div>';
+	}
+
+	function skeletonRows(count) {
+		var html = '';
+		for (var i = 0; i < count; i++) {
+			html += '<div class="skeleton-row"><span class="sk circle"></span><span class="sk icon"></span><span class="sk lines"><span class="sk line"></span><span class="sk line short"></span></span></div>';
+		}
+		return html;
+	}
+
+	function renderAppList(preserveScroll) {
+		var list = $('#appList');
+		if (!list) return;
+		var y = window.scrollY;
+		var html = '';
+		if (!S.appsLoaded) {
+			html = skeletonRows(6);
+			setText('appSummary', '正在加载应用…');
+			var btn = $('#btnCleanApps');
+			if (btn) btn.disabled = true;
+			var more0 = $('#btnMoreApps');
+			if (more0) more0.hidden = true;
+			list.innerHTML = html;
+			return;
+		}
+
+		var visible = getVisibleApps();
+		var shown = visible.slice(0, S.appLimit);
+		var groups = processGroups();
+		var runningApps = 0;
+		var knownPkgs = {};
+		S.installed.forEach(function (a) { knownPkgs[a.pkg] = true; });
+		S.selected.forEach(function (_f, pkg) { knownPkgs[pkg] = true; });
+		groups.forEach(function (pids, pkg) { if (knownPkgs[pkg]) runningApps++; });
+		setText('appSummary', S.installed.length + ' 个应用 · 规则 ' + S.selected.size + '（启用 ' + enabledAppRules() + '） · 运行中 ' + runningApps);
+
+		var cleanBtn = $('#btnCleanApps');
+		if (cleanBtn) cleanBtn.disabled = enabledAppRules() === 0;
+
+		if (!visible.length) {
+			if (!S.installed.length && !S.selected.size) {
+				html = emptyHtml('apps', '没有读取到应用', '请确认 root 管理器允许 WebUI 执行 pm 命令，然后点右侧刷新。');
+			} else {
+				html = emptyHtml('search', '没有符合条件的应用', '换个关键词，或切换上方筛选条件。');
+			}
+		} else {
+			shown.forEach(function (app) {
+				var lockedReal = app.locked;
+				var hasLabel = app.label !== app.pkg;
+				var tags = '';
+				if (app.selected) {
+					tags += '<span class="tag ' + (app.flags.enabled ? 'primary' : '') + '">' + esc(appModeText(app.flags)) + '</span>';
+					if (!app.flags.enabled) tags += '<span class="tag">已暂停</span>';
+				}
+				if (app.type === 'missing') tags += '<span class="tag">未安装</span>';
+				if (lockedReal) tags += '<span class="tag lock">' + ic('lock') + '系统保护</span>';
+				var ruleOn = app.selected && app.flags.enabled;
+				var switchDisabled = lockedReal || !!S.pendingApps[app.pkg];
+				var img = S.native && S.canIcons ? '<img src="ksu://icon/' + encodeURIComponent(app.pkg) + '" alt="" loading="lazy">' : '';
+				var hue = hashHue(app.pkg);
+				var letter = (app.label.replace(/\s+/g, '').charAt(0) || app.pkg.charAt(0) || '?').toUpperCase();
+				html += '<div class="app-row' + (app.selected ? ' selected' : '') + (app.selected && !app.flags.enabled ? ' paused' : '') + (lockedReal ? ' locked' : '') + '" data-pkg="' + esc(app.pkg) + '">' +
+					'<label class="switch app-rule-switch" aria-label="' + esc('启用应用规则 ' + app.label) + '">' +
+					'<input type="checkbox" data-app-enabled="' + esc(app.pkg) + '"' + (ruleOn ? ' checked' : '') + (switchDisabled ? ' disabled' : '') + '>' +
+					'<span class="switch-track"><span class="switch-thumb"></span></span></label>' +
+					'<span class="app-icon" style="--icon-bg:hsl(' + hue + ' 72% 93%);--icon-fg:hsl(' + hue + ' 42% 34%)" aria-hidden="true"><span>' + esc(letter) + '</span>' + img + '</span>' +
+					'<button type="button" class="app-main" data-action="open-app">' +
+					'<span class="app-title">' + esc(app.label) + '</span>' +
+					(hasLabel ? '<span class="app-sub">' + esc(app.pkg) + '</span>' : '') +
+					(tags ? '<span class="app-tags">' + tags + '</span>' : '') +
+					'</button>' +
+					'<span class="app-right">' +
+					(app.runningCount ? '<span class="run-count"><i></i>' + app.runningCount + '</span>' : '') +
+					'<button type="button" class="icon-btn" data-action="open-app" aria-label="查看 ' + esc(app.label) + ' 详情">' + ic('chevron') + '</button>' +
+					'</span></div>';
+			});
+		}
+		list.innerHTML = html;
+		var more = $('#btnMoreApps');
+		if (more) {
+			var rest = Math.max(0, visible.length - shown.length);
+			more.hidden = rest === 0;
+			more.textContent = '显示更多应用（还有 ' + rest + ' 个）';
+		}
+		if (preserveScroll) window.scrollTo(0, y);
+	}
+
+	function findApp(pkg) {
+		for (var i = 0; i < S.installed.length; i++) if (S.installed[i].pkg === pkg) return S.installed[i];
+		return { pkg: pkg, type: 'missing', locked: false };
+	}
+
+	function appLabel(pkg) {
+		return S.labels.get(pkg) || pkg;
+	}
+
+	function renderRuleApps() {
+		var box = $('#ruleApps');
+		if (!box) return;
+		var pkgs = Array.from(S.selected.keys());
+		if (!pkgs.length) {
+			box.innerHTML = emptyHtml('apps', '还没有应用规则', '到应用页打开应用规则的开关，它们会按选定的主/子进程范围自动清理。');
+			return;
+		}
+		pkgs.sort(function (a, b) { return collator.compare(appLabel(a), appLabel(b)) || a.localeCompare(b); });
+		var html = '';
+		pkgs.forEach(function (pkg) {
+			var app = findApp(pkg);
+			var flags = S.selected.get(pkg);
+			var eff = effectiveMode(pkg);
+			var meta = appLabel(pkg);
+			html += '<div class="rule-app">' +
+				appIconHtml({ pkg: pkg, label: meta }, 'small') +
+				'<div class="rule-app-main"><div class="rule-app-name">' + esc(meta) + '</div><div class="rule-app-pkg">' + esc(pkg) + '</div></div>' +
+				'<span class="tag ' + (eff && (eff.main || eff.child) ? 'primary' : 'error') + '">' + esc(eff && (eff.main || eff.child) ? appModeText(eff) : '范围为空') + '</span>' +
+				(!flags.enabled ? '<span class="tag">已暂停</span>' : '') +
+				'</div>';
+		});
+		box.innerHTML = html;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Rules page                                                          */
+	/* ------------------------------------------------------------------ */
+
+	function updateRuleModeUI() {
+		$$('#ruleMode .seg-btn').forEach(function (btn) {
+			var on = btn.getAttribute('data-mode') === S.ruleMode;
+			btn.classList.toggle('active', on);
+			btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+		});
+	}
+
+	function ruleScopeShort(r) {
+		if (r.main && r.child) return '主 + 子';
+		if (r.main) return '仅主进程';
+		if (r.child) return '仅子进程';
+		return '已排除';
+	}
+
+	function renderRules() {
+		var box = $('#ruleList');
+		if (!box) return;
+		if (!S.rulesLoaded) {
+			box.innerHTML = skeletonRows(4);
+			setText('rulesSummary', '正在读取规则…');
+			return;
+		}
+		var active = S.rules.filter(function (r) { return r.enabled; }).length;
+		var fuzzy = S.rules.filter(function (r) { return r.mode === 'fuzzy'; }).length;
+		setText('rulesSummary', '启用 ' + active + ' / 共 ' + S.rules.length + ' 条 · 模糊匹配 ' + fuzzy + ' 条');
+		setText('rulesLive', '已同步');
+		if (!S.rules.length) {
+			box.innerHTML = emptyHtml('rule-list', '还没有进程规则', '添加一个进程名，或点“还原默认”载入安全的内置规则。');
+			return;
+		}
+		var html = '';
+		S.rules.forEach(function (r) {
+			var pending = !!S.pendingRule[r.id];
+			html += '<div class="rule-row' + (r.enabled ? '' : ' disabled') + '" data-id="' + esc(r.id) + '">' +
+				'<div class="rule-main">' +
+				'<div class="rule-name">' + esc(r.name) + '</div>' +
+				'<div class="rule-meta">' +
+				'<span class="tag ' + (r.mode === 'fuzzy' ? 'fuzzy' : 'primary') + '">' + (r.mode === 'fuzzy' ? '模糊匹配' : '完全匹配') + '</span>' +
+				'<button type="button" class="tag tag-btn" data-rule-scope="' + esc(r.id) + '" aria-label="修改规则 ' + esc(r.name) + ' 的主子进程范围"' + (pending ? ' disabled' : '') + '>' + esc(ruleScopeShort(r)) + ic('chevron', 'tag-chevron') + '</button>' +
+				'<span class="rule-id">#' + esc(r.id) + '</span>' +
+				'<span class="tag">' + (r.enabled ? '已启用' : '已停用') + '</span>' +
+				'</div></div>' +
+				'<label class="switch" aria-label="开启或关闭规则 ' + esc(r.name) + '">' +
+				'<input type="checkbox" data-rule-toggle="' + esc(r.id) + '"' + (r.enabled ? ' checked' : '') + (pending ? ' disabled' : '') + '>' +
+				'<span class="switch-track"><span class="switch-thumb"></span></span></label>' +
+				'<button type="button" class="icon-btn" data-rule-delete="' + esc(r.id) + '" aria-label="删除规则 ' + esc(r.name) + '"' + (pending ? ' disabled' : '') + '>' + ic('trash') + '</button>' +
+				'</div>';
+		});
+		box.innerHTML = html;
+	}
+
+	function validateRuleInput(name, mode) {
+		if (!name || /[\x00-\x1f\x7f]/.test(name)) return 'invalid-name';
+		return '';
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Logs page                                                           */
+	/* ------------------------------------------------------------------ */
+
+	function parseLogLines(type, text) {
+		var out = [];
+		String(text || '').split(/\r?\n/).forEach(function (line) {
+			if (!line) return;
+			var p = line.split('\t');
+			if (type === 'cleaned') {
+				if (p.length < 7) return;
+				out.push({ stamp: p[0], pid: p[1], uid: p[2], name: p[3], freed: toInt(p[4], 0), match: p[5], source: p[6] });
+			} else {
+				if (p.length < 3) return;
+				var source = p[1];
+				var m = /^\[(.*)\]$/.exec(source);
+				out.push({ stamp: p[0], source: m ? m[1] : source, msg: p.slice(2).join('\t') });
+			}
+		});
+		return out;
+	}
+
+	function logSourceLabel(source) {
+		return SOURCE_LABEL[source] || source;
+	}
+
+	function logSourceClass(source) {
+		var safe = String(source || '').replace(/[^A-Za-z0-9_-]/g, '');
+		return safe || 'auto';
+	}
+
+	function matchLabel(match) {
+		var m = String(match || '');
+		if (m.indexOf('rule:') === 0) return '规则 ' + m.slice(5);
+		if (m.indexOf('app:') === 0) return '应用 ' + m.slice(4);
+		if (m.indexOf('pid:') === 0) return 'PID ' + m.slice(4);
+		return m || '规则';
+	}
+
+	function highlightTokens(message) {
+		return esc(message).replace(/\b(pid|uid|freed_kb|scanned|killed|duration|interval|old|new|residue|total|active|mode|truncated|enabled|value|name|match|id|count)=([A-Za-z0-9_.:-]+)/g,
+			function (_m, key, value) { return '<span class="log-k">' + key + '=' + value + '</span>'; });
+	}
+
+	function detailMessageHtml(msg) {
+		var m = /^KILL pid=(\d+) uid=(\d+) name=(\S+) match=(.+?) freed_kb=(\d+)$/.exec(msg);
+		if (m) {
+			return '<strong>结束进程</strong> <span class="log-k">' + esc(m[3]) + '</span> · PID ' + esc(m[1]) + ' · ' + esc(matchLabel(m[4])) +
+				' · 释放 ' + fmtKB(m[5]);
+		}
+		m = /^GONE pid=(\d+) name=(\S+) match=(.*?) \(already exited\)$/.exec(msg);
+		if (m) {
+			return '<strong>进程已提前退出</strong> <span class="log-k">' + esc(m[2]) + '</span> · PID ' + esc(m[1]) + ' · ' + esc(matchLabel(m[3]));
+		}
+		m = /^PASS mode=(\S+) scanned=(\d+) killed=(\d+) freed_kb=(\d+) duration=(\d+)s truncated=(\d+)$/.exec(msg);
+		if (m) {
+			return '<strong>完成一轮清理</strong> · 模式 <span class="log-k">' + esc(m[1]) + '</span> · 扫描 ' + esc(m[2]) + ' · 清理 <strong>' + esc(m[3]) +
+				'</strong> · 用时 ' + esc(m[5]) + ' 秒' + (m[6] === '1' ? ' · 已达时间预算，剩余跳过' : '');
+		}
+		return highlightTokens(msg);
+	}
+
+	function renderLogs() {
+		var box = $('#logList');
+		if (!box) return;
+		$$('#logTabs .seg-btn').forEach(function (btn) {
+			var on = btn.getAttribute('data-log') === S.logTab;
+			btn.classList.toggle('active', on);
+			btn.setAttribute('aria-selected', on ? 'true' : 'false');
+		});
+		var rows = S.logs[S.logTab] || [];
+		var loaded = S.logsLoaded[S.logTab];
+		var tabName = S.logTab === 'detail' ? '详细' : (S.logTab === 'simple' ? '简洁' : '已清除进程');
+		var meta = loaded ? (tabName + ' · ' + rows.length + ' 条 · 每 4 秒自动刷新') : '正在读取' + tabName + '日志…';
+		setText('logMeta', meta);
+		var sig = loaded
+			? (S.logTab + '|' + rows.length + '|' + (rows.length ? (rows[rows.length - 1].stamp + '|' + (rows[rows.length - 1].name || rows[rows.length - 1].msg || '')) : ''))
+			: 'loading';
+		if (S.logShown === S.logTab && S.logSig[S.logTab] === sig && box.innerHTML) return;
+		S.logSig[S.logTab] = sig;
+		S.logShown = S.logTab;
+		if (!loaded) {
+			box.innerHTML = '<div class="empty"><span class="spinner"></span><b>读取日志</b><span>正在从模块读取最近记录</span></div>';
+			return;
+		}
+		if (!rows.length) {
+			var title = S.logTab === 'cleaned' ? '还没有已清除进程' : (S.logTab === 'simple' ? '还没有简洁摘要' : '还没有详细日志');
+			var desc = S.logTab === 'cleaned' ? '手动或自动清理成功后，这里会留下进程名称、PID、释放内存和命中的规则。' :
+				'看门狗启动后，每一轮轮询与清理都会记录在这里。';
+			box.innerHTML = emptyHtml('logs', title, desc);
+			return;
+		}
+		var html = '';
+		rows.slice().reverse().forEach(function (row) {
+			if (S.logTab === 'cleaned') {
+				html += '<div class="clean-item">' +
+					'<span class="clean-icon">' + ic('check') + '</span>' +
+					'<div class="clean-main"><div class="clean-name">' + esc(row.name) + '</div>' +
+					'<div class="clean-meta">PID ' + esc(row.pid) + ' · ' + esc(matchLabel(row.match)) + ' · 释放 ' + fmtKB(row.freed) + '</div></div>' +
+					'<div class="clean-time"><b>' + esc(fmtStampTime(row.stamp)) + '</b><span>' + esc(fmtDateLabel(row.stamp)) + '</span></div>' +
+					'</div>';
+			} else {
+				html += '<div class="log-item">' +
+					'<div class="log-head"><span class="log-time">' + esc(fmtStampTime(row.stamp)) + '</span>' +
+					'<span class="log-badge ' + logSourceClass(row.source) + '">' + esc(logSourceLabel(row.source)) + '</span>' +
+					'<span class="log-date">' + esc(fmtDateLabel(row.stamp)) + '</span></div>' +
+					'<div class="log-msg">' + (S.logTab === 'detail' ? detailMessageHtml(row.msg) : esc(row.msg)) + '</div>' +
+					'</div>';
+			}
+		});
+		box.innerHTML = html;
+	}
+
+	function refreshLogs(quiet) {
+		if (S.fetch.logs) return Promise.resolve();
+		S.fetch.logs = true;
+		var tab = S.logTab;
+		return api('logs', tab, '160').then(function (text) {
+			S.logs[tab] = parseLogLines(tab, text);
+			S.logsLoaded[tab] = true;
+			S.logAt = Date.now();
+			if (S.page === 'logs' && S.logTab === tab) renderLogs();
+		}).catch(function (e) {
+			if (!quiet) toastError(e);
+			if (S.page === 'logs' && S.logTab === tab) {
+				S.logsLoaded[tab] = true;
+				if (!S.logs[tab].length) S.logs[tab] = [];
+				renderLogs();
+			}
+		}).then(function () {
+			S.fetch.logs = false;
+			// A tab switch may have happened while the previous tab was being
+			// fetched. Immediately fetch the newly visible tab instead of
+			// waiting for the 4 second timer.
+			if (S.ready && S.page === 'logs' && S.logTab !== tab) {
+				setTimeout(function () { refreshLogs(true); }, 0);
+			}
+		});
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Feedback: toast, dialog, sheets                                     */
+	/* ------------------------------------------------------------------ */
+
+	function toast(message, tone, duration) {
+		var el = $('#toast');
+		if (!el) return;
+		if (S.toastTimer) clearTimeout(S.toastTimer);
+		var sheetEl = $('#sheet');
+		var dialogEl = $('#dialog');
+		var overlay = (sheetEl && !sheetEl.hidden) || (dialogEl && !dialogEl.hidden);
+		el.className = 'toast' + (overlay ? ' top' : '') + (tone ? ' ' + tone : '');
+		el.innerHTML = ic(tone === 'error' ? 'alert' : (tone === 'good' ? 'check' : 'info')) + '<span>' + esc(message) + '</span>';
+		el.classList.add('show');
+		S.toastTimer = setTimeout(function () { el.classList.remove('show'); }, duration || 2800);
+	}
+
+	function toastError(e) {
+		toast(errorText(e), 'error', 3600);
+	}
+
+	function openSheetEl() {
+		var sheet = $('#sheet');
+		var scrim = $('#scrim');
+		if (!sheet || !scrim) return;
+		sheet.hidden = false;
+		scrim.hidden = false;
+		document.body.classList.add('sheet-open');
+		window.requestAnimationFrame(function () {
+			scrim.classList.add('open');
+			sheet.classList.add('open');
+		});
+	}
+
+	function closeSheet(clear) {
+		var sheet = $('#sheet');
+		var scrim = $('#scrim');
+		if (!sheet || !scrim) return;
+		sheet.classList.remove('open');
+		scrim.classList.remove('open');
+		document.body.classList.remove('sheet-open');
+		setTimeout(function () {
+			if (!sheet.classList.contains('open')) {
+				sheet.hidden = true;
+				scrim.hidden = true;
+				if (clear !== false) {
+					S.sheet = null;
+					$('#sheetBody').innerHTML = '';
+				}
+			}
+		}, 340);
+		if (clear !== false) S.sheet = null;
+	}
+
+	function showSheet(type, props) {
+		S.sheet = Object.assign({ type: type }, props || {});
+		renderSheet();
+		openSheetEl();
+	}
+
+	function confirmDialog(opts) {
+		var wrap = $('#dialog');
+		var card = $('#dialogCard');
+		if (!wrap || !card) return;
+		S.dialogConfirm = opts.onConfirm || null;
+		card.innerHTML =
+			'<h2 class="dialog-title" id="dialogTitle">' + esc(opts.title || '确认操作') + '</h2>' +
+			'<p class="dialog-text">' + esc(opts.text || '') + '</p>' +
+			'<div class="dialog-actions">' +
+			'<button type="button" class="btn secondary" data-dialog="cancel">' + esc(opts.cancelLabel || '取消') + '</button>' +
+			'<button type="button" class="btn ' + (opts.danger ? 'danger-fill' : 'primary') + '" data-dialog="confirm">' + esc(opts.confirmLabel || '确定') + '</button>' +
+			'</div>';
+		document.body.classList.add('dialog-open');
+		wrap.hidden = false;
+	}
+
+	function hideDialog() {
+		var wrap = $('#dialog');
+		if (wrap) wrap.hidden = true;
+		document.body.classList.remove('dialog-open');
+		S.dialogConfirm = null;
+	}
+
+	function withBusy(btn, fn) {
+		if (!btn) return Promise.resolve(fn());
+		if (btn.dataset.busy === '1') return Promise.resolve();
+		var oldHtml = btn.innerHTML;
+		var wasDisabled = btn.disabled;
+		btn.dataset.busy = '1';
+		btn.disabled = true;
+		btn.innerHTML = '<span class="spinner"></span><span>处理中…</span>';
+		return Promise.resolve().then(fn).catch(function (e) {
+			toastError(e);
+		}).then(function () {
+			if (btn.isConnected) {
+				btn.innerHTML = oldHtml;
+				btn.disabled = btn.id === 'btnCleanApps' ? enabledAppRules() === 0 : wasDisabled;
+			}
+			delete btn.dataset.busy;
+		});
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Mutations                                                           */
+	/* ------------------------------------------------------------------ */
+
+	function afterMutation() {
+		var tasks = [refreshStatus(true)];
+		if (S.page === 'logs') tasks.push(refreshLogs(true));
+		if (S.page === 'apps') tasks.push(refreshProcesses(true));
+		return Promise.all(tasks);
+	}
+
+	function rerenderAppViews() {
+		renderAppList(true);
+		renderRuleApps();
+		if (S.sheet && S.sheet.type === 'app') renderSheet(true);
+	}
+
+	function onAppRuleSwitch(pkg, input) {
+		var want = !!input.checked;
+		if (S.pendingApps[pkg]) {
+			input.checked = !want;
+			return Promise.resolve();
+		}
+		var app = findApp(pkg);
+		if (want && app.locked) {
+			input.checked = false;
+			toast('该应用受系统保护，不能加入清理', 'error');
+			return Promise.resolve();
+		}
+		var existing = S.selected.get(pkg) || null;
+		if (!want && !existing) {
+			input.checked = false;
+			return Promise.resolve();
+		}
+		S.pendingApps[pkg] = true;
+		var previous = existing ? { main: !!existing.main, child: !!existing.child, enabled: existing.enabled !== false } : null;
+		var request;
+		if (want) {
+			if (existing) {
+				S.selected.set(pkg, { main: previous.main, child: previous.child, enabled: true });
+				request = api('app-enable', pkg, '1');
+			} else {
+				S.selected.set(pkg, { main: true, child: true, enabled: true });
+				request = api('app-set', pkg, '1', '1', '1', '1');
+			}
+		} else {
+			S.selected.set(pkg, { main: previous.main, child: previous.child, enabled: false });
+			request = api('app-enable', pkg, '0');
+		}
+		rerenderAppViews();
+		return request.then(function () {
+			return afterMutation();
+		}).catch(function (e) {
+			if (previous) S.selected.set(pkg, previous); else S.selected.delete(pkg);
+			toastError(e);
+		}).then(function () {
+			delete S.pendingApps[pkg];
+			rerenderAppViews();
+		});
+	}
+
+	function removeAppRule(pkg) {
+		if (!S.selected.has(pkg) || S.pendingApps[pkg]) return Promise.resolve();
+		var previous = S.selected.get(pkg);
+		S.pendingApps[pkg] = true;
+		S.selected.delete(pkg);
+		rerenderAppViews();
+		return api('app-set', pkg, '0', '0', '0', '0').then(function () {
+			return afterMutation();
+		}).catch(function (e) {
+			S.selected.set(pkg, previous);
+			toastError(e);
+		}).then(function () {
+			delete S.pendingApps[pkg];
+			rerenderAppViews();
+		});
+	}
+
+	function askRemoveAppRule(pkg) {
+		if (!S.selected.has(pkg) || S.pendingApps[pkg]) return;
+		confirmDialog({
+			title: '移除应用规则？',
+			text: '会删除该应用保存的主/子进程范围与启用状态，应用本身不会被卸载；再次打开开关时会以“主进程 + 子进程”重新加入。',
+			confirmLabel: '移除规则',
+			danger: true,
+			onConfirm: function () { return removeAppRule(pkg); }
+		});
+	}
+
+	function setAppFlags(pkg, main, child) {
+		var flags = S.selected.get(pkg);
+		if (!flags || S.pendingApps[pkg]) return Promise.resolve();
+		if (!main && !child) {
+			toast('主进程和子进程至少保留一种范围', 'error');
+			return Promise.resolve();
+		}
+		var previous = { main: !!flags.main, child: !!flags.child, enabled: !!flags.enabled };
+		if (previous.main === !!main && previous.child === !!child) return Promise.resolve();
+		S.pendingApps[pkg] = true;
+		S.selected.set(pkg, { main: !!main, child: !!child, enabled: previous.enabled });
+		rerenderAppViews();
+		return api('app-set', pkg, '1', main ? '1' : '0', child ? '1' : '0', previous.enabled ? '1' : '0').then(function () {
+			return afterMutation();
+		}).catch(function (e) {
+			S.selected.set(pkg, previous);
+			toastError(e);
+		}).then(function () {
+			delete S.pendingApps[pkg];
+			rerenderAppViews();
+		});
+	}
+
+	function cleanPidAction(pid, uid) {
+		return api('clean-pid', String(pid), uid == null ? '' : String(uid)).then(function (text) {
+			var r = parseKV(text);
+			toast('已清理 PID ' + pid + ' · 释放 ' + fmtKB(r.freed_kb), 'good');
+			return afterMutation().then(function () { return true; });
+		}).catch(function (e) {
+			toastError(e);
+			return refreshProcesses(true).then(function () { return false; });
+		});
+	}
+
+	function performCleanNow() {
+		return api('clean-now').then(function (text) {
+			var res = parseKV(text);
+			return afterMutation().then(function () { return res; });
+		});
+	}
+
+	function askCleanNow(btn) {
+		return withBusy(btn, function () {
+			return performCleanNow().then(function (res) {
+				var k = toInt(res.killed, 0);
+				toast(k > 0 ? ('已清理 ' + k + ' 个进程 · 释放 ' + fmtKB(res.freed_kb)) : '没有匹配的进程', k > 0 ? 'good' : '');
+			});
+		});
+	}
+
+	function askCleanApps() {
+		var count = enabledAppRules();
+		if (!count) {
+			toast('没有启用的应用规则', 'error');
+			return;
+		}
+		confirmDialog({
+			title: '清理所选应用？',
+			text: '将按已启用的 ' + count + ' 条应用规则各自的清理范围（全部 / 仅主进程 / 仅子进程），结束匹配的进程；已暂停的规则会被跳过。',
+			confirmLabel: '立即清理',
+			danger: true,
+			onConfirm: function () {
+				return withBusy($('#btnCleanApps'), function () {
+					return api('clean-apps').then(function (text) {
+						var r = parseKV(text);
+						var k = toInt(r.killed, 0);
+						toast(k > 0 ? ('已清理 ' + k + ' 个进程 · 释放 ' + fmtKB(r.freed_kb)) : '没有匹配的进程', k > 0 ? 'good' : '');
+						return afterMutation().then(function () {
+							renderAppList(true);
+							if (S.sheet && S.sheet.type === 'app') renderSheet(true);
+						});
+					});
+				});
+			}
+		});
+	}
+
+	function askReload() {
+		confirmDialog({
+			title: '热重载看门狗？',
+			text: '会结束旧的看门狗进程及其唤醒子进程，再启动一个新的看门狗。\n重载后 PID 会变化，今日统计、规则和应用选择会保留。',
+			confirmLabel: '热重载',
+			onConfirm: function () { return doReload(); }
+		});
+	}
+
+	function doReload() {
+		if (S.reloading) {
+			toast('热重载正在进行中，请稍候');
+			return Promise.resolve();
+		}
+		S.reloading = true;
+		S.sheet = { type: 'reloadProgress' };
+		renderSheet();
+		openSheetEl();
+		// Give immediate visual feedback before the root call. If the bridge is
+		// slow, switch to a calm "still working" state instead of leaving the
+		// page looking frozen.
+		var slowTimer = setTimeout(function () {
+			if (S.sheet && S.sheet.type === 'reloadProgress') {
+				S.sheet.slow = true;
+				renderSheet(true);
+			}
+		}, 9000);
+		return api('reload').then(function (text) {
+			clearTimeout(slowTimer);
+			S.reloading = false;
+			var r = parseKV(text);
+			return refreshStatus(true).then(function () {
+				if (S.sheet && S.sheet.type === 'reloadProgress') {
+					S.sheet = { type: 'reloadResult', result: r };
+					renderSheet();
+					openSheetEl();
+				} else {
+					toast('热重载完成：' + (r.old_pid || '无') + ' → ' + (r.new_pid || '已停用'), 'good');
+				}
+			});
+		}).catch(function (e) {
+			clearTimeout(slowTimer);
+			S.reloading = false;
+			if (S.sheet && S.sheet.type === 'reloadProgress') {
+				S.sheet = { type: 'reloadError', error: errorText(e) };
+				renderSheet(true);
+			}
+			toastError(e);
+		});
+	}
+
+	function askCleanApp(pkg) {
+		var eff = effectiveMode(pkg);
+		if (!S.selected.has(pkg)) {
+			eff = { main: true, child: true };
+		}
+		if (!eff || (!eff.main && !eff.child)) {
+			toast('该应用的清理范围为空，请先在详情中选择主进程或子进程', 'error');
+			return Promise.resolve();
+		}
+		return withBusy($('#sheetBody [data-action="sheet-clean-app"]'), function () {
+			return api('clean-app', pkg, eff.main ? '1' : '0', eff.child ? '1' : '0').then(function (text) {
+				var r = parseKV(text);
+				var k = toInt(r.killed, 0);
+				toast(k > 0 ? ('已清理 ' + appLabel(pkg) + ' 的 ' + k + ' 个进程') : '该应用当前没有匹配的运行进程', k > 0 ? 'good' : '');
+				return afterMutation().then(function () {
+					if (S.sheet && S.sheet.type === 'app') renderSheet(true);
+				});
+			});
+		});
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Sheet contents                                                      */
+	/* ------------------------------------------------------------------ */
+
+	function sheetHead(iconName, title, desc, iconClass) {
+		return '<div class="sheet-head">' +
+			'<span class="sheet-icon ' + (iconClass || '') + '">' + ic(iconName) + '</span>' +
+			'<div class="sheet-head-copy"><h2 class="sheet-title">' + esc(title) + '</h2>' +
+			'<p class="sheet-desc">' + (desc || '') + '</p></div>' +
+			'<button type="button" class="icon-btn sheet-close" data-action="close-sheet" aria-label="关闭">' + ic('x') + '</button>' +
+			'</div>';
+	}
+
+	function buildRuleScopeSheet(id) {
+		var rule = findRule(id);
+		var desc = rule
+			? esc(rule.mode === 'fuzzy' ? '模糊匹配' : '完全匹配') + ' · ' + esc(rule.name)
+			: '规则不存在';
+		var html = sheetHead('rules', '规则清理范围', desc, '');
+		if (!rule) {
+			html += '<p class="sheet-note">规则可能已被删除或重新载入，请返回规则页重试。</p>' +
+				'<div class="sheet-actions"><button type="button" class="btn primary" data-action="close-sheet">完成</button></div>';
+			return html;
+		}
+		var pending = !!S.pendingRule[id];
+		html += '<div class="sheet-section">' +
+			'<h3 class="sheet-section-title">清理对象</h3>' +
+			'<div class="segmented mode-picker" role="group" aria-label="清理对象">' +
+			'<button type="button" class="seg-btn' + (rule.main && rule.child ? ' active' : '') + '" data-rule-scope-mode="all" aria-pressed="' + (rule.main && rule.child ? 'true' : 'false') + '"' + (pending ? ' disabled' : '') + '>全部</button>' +
+			'<button type="button" class="seg-btn' + (rule.main && !rule.child ? ' active' : '') + '" data-rule-scope-mode="main" aria-pressed="' + (rule.main && !rule.child ? 'true' : 'false') + '"' + (pending ? ' disabled' : '') + '>仅主进程</button>' +
+			'<button type="button" class="seg-btn' + (!rule.main && rule.child ? ' active' : '') + '" data-rule-scope-mode="child" aria-pressed="' + (!rule.main && rule.child ? 'true' : 'false') + '"' + (pending ? ' disabled' : '') + '>仅子进程</button>' +
+			'</div>' +
+			'<p class="sheet-note">选择后立即保存；运行中的规则下一次轮询即按新范围匹配。名称中带 “:” 的进程按子进程计，其余按主进程计。</p>' +
+			(rule.enabled ? '' : '<p class="sheet-note">当前规则已停用，新范围会在启用后生效。</p>') +
+			'</div>' +
+			'<div class="sheet-actions"><button type="button" class="btn primary" data-action="close-sheet">完成</button></div>';
+		return html;
+	}
+
+	function buildAppSheet(pkg) {
+		var app = findApp(pkg);
+		var label = appLabel(pkg);
+		var flags = S.selected.get(pkg) || null;
+		var selected = !!flags;
+		var ruleEnabled = selected && flags.enabled !== false;
+		var running = processGroups().get(pkg) || [];
+		var locked = !!app.locked;
+		var effective = selected ? { main: !!flags.main, child: !!flags.child } : { main: true, child: true };
+		var pending = !!S.pendingApps[pkg];
+		var html = sheetHead('apps', label, esc(pkg) + ' · ' + running.length + ' 个运行进程', '');
+		if (locked) {
+			html += '<div class="callout warn">' + ic('lock') + '<p><b>系统保护应用</b><br>这个应用属于核心系统组件，不能加入自动清理，也不能在这里结束进程。</p></div>';
+		}
+		html += '<div class="sheet-section">' +
+			'<h3 class="sheet-section-title">自动清理</h3>' +
+			'<div class="sheet-choice-row">' +
+			'<div class="sheet-choice-copy"><b>启用自动清理</b><span>' +
+			(selected
+				? (ruleEnabled ? '已启用；看门狗会按下方范围清理它。' : '已暂停；规则与父子范围保留，自动清理会跳过它。')
+				: '打开后加入应用规则，默认清理主进程和子进程；可在下方即时调整范围。') +
+			'</span></div>' +
+			'<label class="switch" aria-label="启用自动清理"><input type="checkbox" data-sheet-app-enabled="' + esc(pkg) + '"' +
+			(ruleEnabled ? ' checked' : '') + (locked || pending ? ' disabled' : '') + '><span class="switch-track"><span class="switch-thumb"></span></span></label>' +
+			'</div>';
+		if (selected) {
+			html += '<div class="segmented mode-picker" id="appModePicker" role="group" aria-label="清理范围">' +
+				'<button type="button" class="seg-btn' + (flags.main && flags.child ? ' active' : '') + '" data-app-mode="all" aria-pressed="' + (flags.main && flags.child ? 'true' : 'false') + '"' + (pending ? ' disabled' : '') + '>全部</button>' +
+				'<button type="button" class="seg-btn' + (flags.main && !flags.child ? ' active' : '') + '" data-app-mode="main" aria-pressed="' + (flags.main && !flags.child ? 'true' : 'false') + '"' + (pending ? ' disabled' : '') + '>仅主进程</button>' +
+				'<button type="button" class="seg-btn' + (!flags.main && flags.child ? ' active' : '') + '" data-app-mode="child" aria-pressed="' + (!flags.main && flags.child ? 'true' : 'false') + '"' + (pending ? ' disabled' : '') + '>仅子进程</button>' +
+				'</div>' +
+				'<p class="sheet-note">范围为该应用单独保存；主进程和子进程至少保留一种。</p>';
+			html += '<button type="button" class="btn ghost full" data-action="app-rule-remove" data-pkg="' + esc(pkg) + '"' + (pending ? ' disabled' : '') + '>' + ic('trash') + '<span>移除应用规则</span></button>';
+		}
+		html += '</div>';
+		html += '<div class="sheet-section">' +
+			'<button type="button" class="btn primary full" data-action="sheet-clean-app" data-pkg="' + esc(pkg) + '"' +
+			(locked || (!effective.main && !effective.child) ? ' disabled' : '') + '>' + ic('bolt') + '<span>立即清理此应用</span></button>' +
+			'<p class="sheet-note">' + (selected ? '使用该应用的清理范围：' + esc(appModeText(effective)) : '未配置应用规则；本次会手动清理该应用的主进程和子进程。') + '</p>' +
+			'</div>';
+		html += '<div class="sheet-section">' +
+			'<h3 class="sheet-section-title">运行中的进程 · ' + running.length + '</h3>';
+		if (!running.length) {
+			html += '<p class="sheet-section-title muted">当前没有运行中的进程</p>';
+		} else {
+			html += '<div class="process-list">';
+			running.forEach(function (p) {
+				var isProtected = locked || p.protectedFlag;
+				html += '<div class="process-row">' +
+					'<span class="process-dot' + (isProtected ? ' locked' : (p.isMain ? '' : ' child')) + '"></span>' +
+					'<div class="process-main"><div class="process-name">' + esc(p.name) + '</div>' +
+					'<div class="process-meta">PID ' + esc(p.pid) + ' · UID ' + esc(p.uid) + ' · ' + (p.isMain ? '主进程' : '子进程') + '</div></div>' +
+					(isProtected
+						? '<span class="tag lock">' + ic('lock') + '保护</span>'
+						: '<button type="button" class="text-btn" data-action="sheet-kill-pid" data-pid="' + esc(p.pid) + '" data-uid="' + esc(p.uid) + '">结束</button>') +
+					'</div>';
+			});
+			html += '</div>';
+		}
+		html += '</div>';
+		html += '<div class="sheet-actions"><button type="button" class="btn secondary" data-action="close-sheet">完成</button></div>';
+		return html;
+	}
+
+	function selfcheckChecks(st, d) {
+		var checks = [];
+		var enabled = st.enabled === '1';
+		var running = st.running === '1';
+		var mode = st.mode === 'balanced' ? '均衡高效' : '深度省电';
+		var interval = toInt(st.poll_interval, POLL_SAVER);
+		var active = toInt(st.rules_active, 0);
+		var total = toInt(st.rules_total, 0);
+		var appTotal = toInt(st.apps_selected, 0);
+		var appEnabled = st.apps_enabled === undefined ? appTotal : toInt(st.apps_enabled, 0);
+		if (running) {
+			checks.push({
+				tone: 'ok', title: '看门狗运行正常',
+				desc: 'PID ' + st.pid + ' · 常驻 ' + fmtKB(toInt(st.daemon_rss_kb, 0)) + ' 内存 · CPU 累计 ' +
+					(toInt(st.daemon_cpu_ticks, 0) / 100).toFixed(2) + ' 秒 · 单看门狗 · 无 worker'
+			});
+		} else {
+			checks.push({
+				tone: enabled ? 'bad' : 'warn', title: '看门狗未运行',
+				desc: enabled ? '总开关已开启，但看门狗进程没有响应。可以尝试热重载。' : '总开关已关闭，自动清理已暂停；手动清理仍然可用。'
+			});
+		}
+		checks.push(enabled ? {
+			tone: 'ok', title: '自动清理已开启',
+			desc: mode + '模式 · 亮屏每 ' + interval + ' 秒轮询 · 当前阶段：' + (PHASE_LABEL[st.phase] || st.phase || '未知')
+		} : {
+			tone: 'warn', title: '自动清理已暂停',
+			desc: '在应用页打开“自动清理”总开关后，看门狗才会轮询。'
+		});
+		checks.push(active > 0 ? {
+			tone: 'ok', title: '进程规则已启用',
+			desc: '启用 ' + active + ' 条 / 共 ' + total + ' 条进程规则'
+		} : {
+			tone: 'warn', title: '没有启用的进程规则',
+			desc: '已启用的应用规则仍会清理；也可以在规则页添加或启用进程规则。'
+		});
+		checks.push(appEnabled > 0 ? {
+			tone: 'ok', title: '应用规则已启用',
+			desc: '启用 ' + appEnabled + ' 条 / 共 ' + appTotal + ' 条应用规则'
+		} : {
+			tone: 'warn', title: '没有启用的应用规则',
+			desc: '在应用页打开应用规则开关，并按需要实时调整主进程 / 子进程范围。'
+		});
+		if (running && enabled) {
+			if (st.screen === 'off') {
+				checks.push({
+					tone: 'ok', title: '息屏深度休眠中',
+					desc: '轮询和清理脚本已停止；每 ' + Math.round(toInt(st.off_interval, 1800) / 60) + ' 分钟最多唤醒 ' +
+						toInt(st.pulse_seconds, 5) + ' 秒，随后继续休眠。'
+				});
+			} else {
+				checks.push({
+					tone: 'ok', title: '亮屏轮询中',
+					desc: '每 ' + interval + ' 秒检查一次规则；屏幕关闭后很快停止轮询，息屏期间由事件监听负责亮屏唤醒。'
+				});
+			}
+		}
+		if (d.inotifyd === '1' && d.backlight_ok === '1') {
+			checks.push({
+				tone: 'ok', title: '亮屏事件唤醒可用',
+				desc: 'inotifyd 监听背光节点；息屏期间亮屏会立刻唤醒看门狗，不需要等待定时脉冲。'
+			});
+		} else {
+			checks.push({
+				tone: 'warn', title: '使用 30 分钟定时回退',
+				desc: '未检测到 inotifyd 或背光节点；息屏后亮屏时最多等待下一次 30 分钟脉冲再恢复轮询。'
+			});
+		}
+		checks.push(d.data_writable === '1' ? {
+			tone: 'ok', title: '数据目录可写',
+			desc: '配置、规则、日志和轮询计数都保存在模块自己的数据目录。'
+		} : {
+			tone: 'bad', title: '数据目录不可写', desc: '请检查模块目录权限或剩余存储空间。'
+		});
+		if (d.last_daemon_error) {
+			checks.push({
+				tone: 'warn', title: '看门狗日志有提示',
+				desc: String(d.last_daemon_error)
+			});
+		}
+		if (toInt(st.last_reload_at, 0) > 0) {
+			checks.push({
+				tone: 'ok', title: '上次热重载成功',
+				desc: (st.last_reload_old || '无') + ' → ' + (st.last_reload_new || '已停用') + ' · 清理残留 ' +
+					toInt(st.last_reload_residue, 0) + ' 个 · ' + fmtClock(st.last_reload_at)
+			});
+		}
+		return checks;
+	}
+
+	function selfcheckMetricsHtml(st) {
+		var running = st.running === '1';
+		var kills = toInt(st.today_kills, 0);
+		var total = toInt(st.rules_total, 0);
+		var active = toInt(st.rules_active, 0);
+		return '<div class="metrics sheet-metrics">' +
+			'<div class="metric"><span class="metric-label">今日清除</span><strong class="metric-value"><span>' + kills + '</span><small>个</small></strong>' +
+			'<span class="metric-sub">已释放 ' + fmtKB(st.today_freed_kb) + '</span></div>' +
+			'<div class="metric"><span class="metric-label">规则数</span><strong class="metric-value"><span>' + active + '</span><small>/ ' + total + '</small></strong>' +
+			'<span class="metric-sub">已启用 / 全部</span></div>' +
+			'<div class="metric"><span class="metric-label">运行时间</span><strong class="metric-value metric-time">' + fmtRuntime(st.runtime_sec) + '</strong>' +
+			'<span class="metric-sub">' + (running ? 'PID ' + esc(st.pid) : '看门狗未运行') + '</span></div>' +
+			'</div>';
+	}
+
+	function buildSelfcheckSheet() {
+		var st = S.status;
+		var d = S.doctor;
+		var html = sheetHead('shield', '运行自检', '看门狗 · 规则 · 屏幕保护 · 资源占用', '');
+		if (S.selfcheck.loading) {
+			html += '<div class="empty" style="margin-top:16px"><span class="spinner"></span><b>正在运行自检</b><span>读取看门狗、规则和屏幕保护状态…</span></div>';
+			return html;
+		}
+		if (S.selfcheck.error) {
+			html += '<div class="callout error" style="margin-top:16px">' + ic('alert') + '<p><b>自检失败</b><br>' + esc(S.selfcheck.error) + '</p></div>' +
+				'<div class="sheet-actions"><button type="button" class="btn primary" data-action="selfcheck-refresh">' + ic('refresh') + '<span>重新检测</span></button></div>';
+			return html;
+		}
+		if (!st || !d) {
+			html += '<div class="sheet-actions"><button type="button" class="btn primary" data-action="selfcheck-refresh">' + ic('shield') + '<span>开始自检</span></button></div>';
+			return html;
+		}
+		html += selfcheckMetricsHtml(st);
+		html += '<div class="check-list">';
+		var checks = selfcheckChecks(st, d);
+		checks.forEach(function (c) {
+			var iconName = c.tone === 'ok' ? 'check' : 'alert';
+			html += '<div class="check-item"><span class="check-icon ' + (c.tone === 'ok' ? '' : (c.tone === 'bad' ? 'bad' : 'warn')) + '">' +
+				ic(iconName) + '</span><div class="check-copy"><b>' + esc(c.title) + '</b><span>' + esc(c.desc) + '</span></div></div>';
+		});
+		html += '</div>';
+		html += '<div class="callout info" style="margin-top:14px">' + ic('info') + '<p><b>主动清理</b><br>按当前全部规则清理一次，不等待下一次轮询，也不会改变轮询节奏。</p></div>';
+		html += '<div class="sheet-actions">' +
+			'<button type="button" class="btn secondary" data-action="sheet-reload">' + ic('refresh') + '<span>热重载</span></button>' +
+			'<button type="button" class="btn primary" data-action="sheet-clean-now">' + ic('bolt') + '<span>按规则清除</span></button>' +
+			'</div>' +
+			'<button type="button" class="btn ghost full" data-action="selfcheck-refresh">' + ic('shield') + '<span>重新检测</span></button>' +
+			'<p class="sheet-note" style="text-align:center">上次检测 ' + fmtClock(S.selfcheck.at / 1000) + ' · 模块 v' + esc(d.version || MODULE_VERSION) +
+			' · Android ' + esc(d.android || '—') + ' · ' + esc(d.manager || 'root') + '</p>';
+		return html;
+	}
+
+	function buildBackupSheet(r) {
+		var html = sheetHead('download', '备份已导出', '包含总开关、模式、逐条规则范围、已选应用和各自范围', '');
+		html += '<div class="sheet-section"><h3 class="sheet-section-title">文件位置</h3>';
+		if (r.sdcard) {
+			html += '<div class="path-box">' + esc(r.sdcard) + '</div>';
+		} else {
+			html += '<div class="callout warn" style="margin-top:0">' + ic('alert') + '<p><b>共享存储不可写</b><br>请使用下面的内部备份路径（需要 root 文件管理器读取）。</p></div>';
+		}
+		html += '<div class="path-box">' + esc(r.path || '（未返回路径）') + '</div>' +
+			'<p class="sheet-note">还原默认规则前会自动生成同样的备份。备份是纯文本 JSON，不会上传到任何地方。</p></div>' +
+			'<div class="sheet-actions"><button type="button" class="btn primary" data-action="close-sheet">完成</button></div>';
+		return html;
+	}
+
+	function fmtBytes(bytes) {
+		var n = Math.max(0, toInt(bytes, 0));
+		if (n < 1024) return n + ' B';
+		if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+		return (n / 1048576).toFixed(2) + ' MB';
+	}
+
+	function buildLogsExportSheet(r) {
+		var html = sheetHead('download', '日志已导出', '详细 / 简洁 / 已清除进程三种视图，附看门狗诊断日志', '');
+		html += '<div class="sheet-section"><h3 class="sheet-section-title">文件位置</h3>';
+		if (r.sdcard) {
+			html += '<div class="path-box">' + esc(r.sdcard) + '</div>';
+		} else {
+			html += '<div class="callout warn" style="margin-top:0">' + ic('alert') + '<p><b>共享存储不可写</b><br>请使用下面的内部路径（需要 root 文件管理器读取）。</p></div>';
+		}
+		html += '<div class="path-box">' + esc(r.path || '（未返回路径）') + '</div>' +
+			'<p class="sheet-note">包含：详细日志 ' + fmtBytes(r.detail_bytes) + ' · 简洁日志 ' + fmtBytes(r.simple_bytes) +
+			' · 已清除进程 ' + fmtBytes(r.cleaned_bytes) + '。文件为 UTF-8 纯文本，不含账号、密码或网络请求。</p></div>' +
+			'<div class="sheet-actions"><button type="button" class="btn primary" data-action="close-sheet">完成</button></div>';
+		return html;
+	}
+
+	function buildModuleInfoSheet() {
+		var st = S.status || {};
+		var html = sheetHead('shield', '进程哨兵', 'v' + esc(MODULE_VERSION) + ' · 作者 ' + esc(MODULE_AUTHOR), '');
+		html += '<div class="callout info" style="margin-top:14px">' + ic('info') +
+			'<p><b>简介</b><br>进程哨兵把功耗放在第一位：只在规则明确命中时清理，不为“杀空后台”反复唤醒系统。' +
+			'它用单看门狗管理秒级轮询、息屏休眠与短脉冲，让清理结果可见、可控、可回溯。</p></div>';
+		html += '<div class="sheet-section"><h3 class="sheet-section-title">核心特性</h3><div class="check-list">' +
+			'<div class="check-item"><span class="check-icon">' + ic('check') + '</span><div class="check-copy"><b>精细范围</b><span>进程规则逐条标定主进程 / 子进程，运行中也可改范围；应用规则有独立开关与各自范围，暂停时保留配置。</span></div></div>' +
+			'<div class="check-item"><span class="check-icon">' + ic('check') + '</span><div class="check-copy"><b>功耗优先</b><span>单看门狗、无 worker；息屏停止轮询，每 30 分钟最多唤醒 5 秒执行一次有硬预算的清理。</span></div></div>' +
+			'<div class="check-item"><span class="check-icon">' + ic('check') + '</span><div class="check-copy"><b>可靠重载</b><span>热重载直接结束旧进程组并启动新看门狗，更换 PID 的同时回收旧 inotifyd 与回调残留。</span></div></div>' +
+			'<div class="check-item"><span class="check-icon">' + ic('check') + '</span><div class="check-copy"><b>可观测</b><span>自检展示今日清除数、规则数、运行时间与内存/CPU；支持规则清空、JSON 备份和三种日志导出。</span></div></div>' +
+			'</div></div>';
+		html += '<div class="sheet-section"><h3 class="sheet-section-title">当前运行</h3>' +
+			'<div class="app-tags">' +
+			'<span class="tag ' + (st.enabled === '1' ? 'primary' : '') + '">总开关' + (st.enabled === '1' ? '开启' : '关闭') + '</span>' +
+			'<span class="tag ' + (st.running === '1' ? 'primary' : '') + '">' + (st.running === '1' ? '看门狗运行中' : '看门狗未运行') + '</span>' +
+			'<span class="tag">' + esc(st.mode === 'balanced' ? '均衡高效' : '深度省电') + '</span>' +
+			'<span class="tag">规则 ' + toInt(st.rules_active, 0) + ' / ' + toInt(st.rules_total, 0) + '</span>' +
+			'<span class="tag">应用规则 ' + (st.apps_enabled === undefined ? toInt(st.apps_selected, 0) : toInt(st.apps_enabled, 0)) + ' / ' + toInt(st.apps_selected, 0) + '</span>' +
+			'</div>' +
+			'<p class="sheet-note">模块 ID：process_sentinel · 不挂载系统文件、不使用元模块。作者：' + esc(MODULE_AUTHOR) + ' · Miuix 风格 WebUI。</p></div>';
+		html += '<div class="sheet-actions"><button type="button" class="btn primary" data-action="close-sheet">' + ic('check') + '<span>完成</span></button></div>';
+		return html;
+	}
+
+	function buildReloadProgressSheet() {
+		var slow = !!(S.sheet && S.sheet.slow);
+		var html = sheetHead('refresh', '正在热重载看门狗', slow ? '耗时比预期长，仍在等待看门狗响应' : '正在结束旧进程树并启动新看门狗', '');
+		html += '<div class="empty" style="margin-top:16px">' +
+			(slow ? ic('info') : '<span class="spinner"></span>') +
+			'<b>' + (slow ? '仍在重载' : '请稍候') + '</b>' +
+			'<span>' + (slow ? '如果长时间没有结果，可以关闭面板后用自检页面检查看门狗状态。' :
+				'旧看门狗和 inotifyd 会被整体结束，新看门狗使用新的 PID；规则、应用和今日统计会保留。') + '</span></div>' +
+			'<div class="sheet-actions"><button type="button" class="btn secondary" data-action="close-sheet">关闭面板</button></div>';
+		return html;
+	}
+
+	function buildReloadErrorSheet() {
+		var err = (S.sheet && S.sheet.error) || '热重载失败';
+		var html = sheetHead('alert', '热重载未完成', '看门狗状态未确认', '');
+		html += '<div class="callout error" style="margin-top:14px">' + ic('alert') + '<p><b>错误信息</b><br>' + esc(err) + '</p></div>' +
+			'<p class="sheet-note">可以重新尝试热重载，或先运行自检查看当前看门狗状态。今日统计与规则不会因失败被清除。</p>' +
+			'<div class="sheet-actions">' +
+			'<button type="button" class="btn secondary" data-action="selfcheck-open">' + ic('shield') + '<span>运行自检</span></button>' +
+			'<button type="button" class="btn primary" data-action="sheet-reload">' + ic('refresh') + '<span>重试</span></button>' +
+			'</div>';
+		return html;
+	}
+
+	function buildReloadSheet(r) {
+		var enabled = r.enabled === '1';
+		var oldPid = r.old_pid || '';
+		var newPid = r.new_pid || '';
+		var html = sheetHead('refresh', enabled ? '热重载完成' : '看门狗已停止', enabled ?
+			'看门狗 PID 已变化，旧进程树已清理' : '总开关已关闭，没有启动新的看门狗', '');
+		html += '<div class="check-list">' +
+			'<div class="check-item"><span class="check-icon">' + ic('check') + '</span><div class="check-copy"><b>旧看门狗已退出</b><span>' +
+			(oldPid ? '旧 PID ' + esc(oldPid) + ' 已结束' : '此前没有运行中的看门狗') + '</span></div></div>' +
+			'<div class="check-item"><span class="check-icon ' + (enabled ? '' : 'warn') + '">' + ic(enabled ? 'check' : 'alert') + '</span><div class="check-copy"><b>' +
+			(enabled ? '新看门狗已启动' : '未启动新看门狗') + '</b><span>' +
+			(enabled ? '新 PID ' + esc(newPid) + '，与旧 PID 不同' : '打开总开关后会自动启动') + '</span></div></div>' +
+			'<div class="check-item"><span class="check-icon">' + ic('check') + '</span><div class="check-copy"><b>旧进程残留已清理</b><span>发现并清理 ' +
+			toInt(r.residue, 0) + ' 个残留子进程；信号正常退出的旧看门狗不计入残留数</span></div></div>' +
+			'<div class="check-item"><span class="check-icon">' + ic('check') + '</span><div class="check-copy"><b>配置与今日统计已保留</b><span>规则、应用选择、模式、今日清除数量不受重载影响</span></div></div>' +
+			'</div>' +
+			'<div class="sheet-actions">' +
+			'<button type="button" class="btn secondary" data-action="selfcheck-open">' + ic('shield') + '<span>运行自检</span></button>' +
+			'<button type="button" class="btn primary" data-action="close-sheet">' + ic('check') + '<span>完成</span></button>' +
+			'</div>';
+		return html;
+	}
+
+	function fillPickList() {
+		var box = $('#pickList');
+		if (!box) return;
+		var qtext = S.pickQuery.trim().toLowerCase();
+		var used = {};
+		S.rules.forEach(function (r) { used[r.name] = true; });
+		var counts = {};
+		S.processes.forEach(function (p) {
+			if (p.protectedFlag) return;
+			if (used[p.name]) return;
+			counts[p.name] = (counts[p.name] || 0) + 1;
+		});
+		var names = Object.keys(counts).filter(function (n) {
+			return !qtext || n.toLowerCase().indexOf(qtext) >= 0;
+		}).sort(collator.compare);
+		if (!names.length) {
+			box.innerHTML = emptyHtml('search', '没有可添加的进程', '当前运行进程都已经有规则，或没有匹配搜索的名称。');
+			return;
+		}
+		var html = '';
+		names.forEach(function (name) {
+			html += '<button type="button" class="pick-item" data-pick-name="' + esc(name) + '">' +
+				'<span class="pick-name">' + esc(name) + '</span><span class="pick-meta">' + counts[name] + ' 个进程</span></button>';
+		});
+		box.innerHTML = html;
+	}
+
+	function buildPickSheet() {
+		var html = sheetHead('rule-list', '从运行中的进程选择', '点一个进程名填入规则输入框，不会直接添加', '');
+		html += '<label class="search-box pick-search" style="margin-top:8px">' + ic('search') +
+			'<input id="pickSearch" type="search" inputmode="search" autocomplete="off" placeholder="搜索进程名" value="' + esc(S.pickQuery) + '">' +
+			'</label><div id="pickList" class="pick-list"></div>';
+		return html;
+	}
+
+	function renderSheet(keepScroll) {
+		var body = $('#sheetBody');
+		if (!body) return;
+		if (!S.sheet) {
+			body.innerHTML = '';
+			return;
+		}
+		var top = body.scrollTop;
+		var html = '';
+		switch (S.sheet.type) {
+			case 'app': html = buildAppSheet(S.sheet.pkg); break;
+			case 'ruleScope': html = buildRuleScopeSheet(S.sheet.id); break;
+			case 'selfcheck': html = buildSelfcheckSheet(); break;
+			case 'backup': html = buildBackupSheet(S.sheet.result || {}); break;
+			case 'logsExport': html = buildLogsExportSheet(S.sheet.result || {}); break;
+			case 'moduleInfo': html = buildModuleInfoSheet(); break;
+			case 'reloadResult': html = buildReloadSheet(S.sheet.result || {}); break;
+			case 'reloadProgress': html = buildReloadProgressSheet(); break;
+			case 'reloadError': html = buildReloadErrorSheet(); break;
+			case 'pickProcess': html = buildPickSheet(); break;
+			default: html = '';
+		}
+		body.innerHTML = html;
+		if (S.sheet.type === 'pickProcess') {
+			fillPickList();
+			var input = $('#pickSearch');
+			if (input) {
+				input.addEventListener('input', function () {
+					S.pickQuery = input.value || '';
+					fillPickList();
+				});
+			}
+		}
+		body.scrollTop = keepScroll ? top : 0;
+	}
+
+	var selfcheckBusy = false;
+
+	function openModuleInfo() {
+		showSheet('moduleInfo');
+	}
+
+	function exportLogs(btn) {
+		return withBusy(btn, function () {
+			return api('export-logs').then(function (text) {
+				showSheet('logsExport', { result: parseKV(text) });
+			});
+		});
+	}
+
+	function openSelfcheck() {
+		S.selfcheck.loading = true;
+		S.selfcheck.error = '';
+		showSheet('selfcheck');
+		refreshSelfcheck();
+	}
+
+	function refreshSelfcheck() {
+		if (selfcheckBusy) return;
+		selfcheckBusy = true;
+		S.selfcheck.loading = true;
+		S.selfcheck.error = '';
+		if (S.sheet && S.sheet.type === 'selfcheck') renderSheet(true);
+		Promise.all([api('status'), api('doctor')]).then(function (res) {
+			S.statusAt = Date.now();
+			applyStatus(parseKV(res[0]));
+			S.doctor = parseKV(res[1]);
+			S.selfcheck.error = '';
+			S.selfcheck.at = Date.now();
+		}).catch(function (e) {
+			S.selfcheck.error = errorText(e);
+		}).then(function () {
+			selfcheckBusy = false;
+			S.selfcheck.loading = false;
+			if (S.sheet && S.sheet.type === 'selfcheck') renderSheet(true);
+		});
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Page and control handlers                                           */
+	/* ------------------------------------------------------------------ */
+
+	// Visual tab switch only: DOM nodes already exist for all three pages, so
+	// this is synchronous and does not trigger any root command or large
+	// re-render. Data loading is kicked off separately, after the paint.
+	function paintPage(page, initial) {
+		if (page !== 'apps' && page !== 'rules' && page !== 'logs') return;
+		S.page = page;
+		$$('.page').forEach(function (el) {
+			el.hidden = el.getAttribute('data-page') !== page;
+		});
+		$$('#navbar .nav-item').forEach(function (btn) {
+			var on = btn.getAttribute('data-page') === page;
+			btn.classList.toggle('active', on);
+			if (on) btn.setAttribute('aria-current', 'page'); else btn.removeAttribute('aria-current');
+		});
+		try { window.localStorage.setItem('process_sentinel_page', page); } catch (e) {}
+		if (!initial) window.scrollTo(0, 0);
+	}
+
+	function loadPageData(page) {
+		if (!S.ready) return;
+		if (page === 'apps') {
+			if (!S.appsLoaded) {
+				renderAppList();
+				loadAppsAndProcesses(true);
+			} else {
+				// Keep the cached list on screen; refresh in the background.
+				refreshProcesses(true);
+				ensureLabelsForVisible(80);
+			}
+		} else if (page === 'rules') {
+			if (!S.rulesLoaded) loadRules(true);
+			ensureLabelsForVisible(80);
+		} else if (page === 'logs') {
+			// renderLogs skips rebuilding when the visible data is unchanged.
+			renderLogs();
+			refreshLogs(true);
+		}
+	}
+
+	function setPage(page, initial) {
+		if (page !== 'apps' && page !== 'rules' && page !== 'logs') return;
+		if (!initial && page === S.page) return;
+		paintPage(page, initial);
+		loadPageData(page);
+	}
+
+	function changeMode(mode) {
+		if (S.pendingMode) return;
+		if (!S.status || S.status.mode === mode) return;
+		S.pendingMode = true;
+		api('set', 'mode', mode).then(function () {
+			return refreshStatus(true);
+		}).then(function () {
+			if (S.sheet && S.sheet.type === 'app') renderSheet(true);
+		}).catch(function (e) {
+			toastError(e);
+		}).then(function () {
+			S.pendingMode = false;
+		});
+	}
+
+	function onMasterChange(input) {
+		var want = input.checked;
+		input.disabled = true;
+		api('set', 'enabled', want ? '1' : '0').then(function () {
+			return refreshStatus(true);
+		}).then(function () {
+			toast(want ? '自动清理已开启' : '自动清理已暂停，手动清理仍可用', want ? 'good' : '');
+			if (S.page === 'apps') return refreshProcesses(true);
+		}).catch(function (e) {
+			toastError(e);
+			return refreshStatus(true);
+		}).then(function () {
+			input.disabled = false;
+		});
+	}
+
+	function onRuleToggle(input) {
+		var id = input.getAttribute('data-rule-toggle');
+		var enabled = input.checked;
+		if (!id || S.pendingRule[id]) return;
+		S.pendingRule[id] = true;
+		input.disabled = true;
+		api('rule-toggle', id, enabled ? '1' : '0').then(function () {
+			delete S.pendingRule[id];
+			return Promise.all([loadRules(true), refreshStatus(true)]);
+		}).catch(function (e) {
+			delete S.pendingRule[id];
+			input.checked = !enabled;
+			input.disabled = false;
+			toastError(e);
+			renderRules();
+		});
+	}
+
+	function onRuleDelete(id) {
+		var rule = null;
+		S.rules.forEach(function (r) { if (r.id === id) rule = r; });
+		if (!rule) return;
+		confirmDialog({
+			title: '删除这条规则？',
+			text: (rule.mode === 'fuzzy' ? '模糊匹配' : '完全匹配') + ' · ' + rule.name +
+				'\n删除后看门狗不再按这条规则清理进程，已清除的历史日志不受影响。',
+			confirmLabel: '删除规则',
+			danger: true,
+			onConfirm: function () {
+				S.pendingRule[id] = true;
+				renderRules();
+				return api('rule-delete', id).then(function () {
+					delete S.pendingRule[id];
+					toast('规则已删除', 'good');
+					return Promise.all([loadRules(true), refreshStatus(true)]);
+				}).catch(function (e) {
+					delete S.pendingRule[id];
+					toastError(e);
+					return loadRules(true);
+				});
+			}
+		});
+	}
+
+	function findRule(id) {
+		for (var i = 0; i < S.rules.length; i++) if (S.rules[i].id === id) return S.rules[i];
+		return null;
+	}
+
+	function openRuleScope(id) {
+		if (!findRule(id)) return;
+		S.sheet = { type: 'ruleScope', id: id };
+		renderSheet();
+		openSheetEl();
+	}
+
+	function setRuleScope(id, main, child) {
+		var rule = findRule(id);
+		if (!rule || S.pendingRule[id]) return Promise.resolve();
+		main = !!main;
+		child = !!child;
+		if (!main && !child) {
+			toast('主进程和子进程至少保留一种范围', 'error');
+			return Promise.resolve();
+		}
+		if (!!rule.main === main && !!rule.child === child) return Promise.resolve();
+		var previous = { main: !!rule.main, child: !!rule.child };
+		S.pendingRule[id] = true;
+		rule.main = main;
+		rule.child = child;
+		renderRules();
+		if (S.sheet && S.sheet.type === 'ruleScope') renderSheet(true);
+		return api('rule-scope', id, main ? '1' : '0', child ? '1' : '0').then(function () {
+			/* No status fields change for a scope-only edit. */
+		}).catch(function (e) {
+			rule.main = previous.main;
+			rule.child = previous.child;
+			toastError(e);
+		}).then(function () {
+			delete S.pendingRule[id];
+			renderRules();
+			if (S.sheet && S.sheet.type === 'ruleScope') renderSheet(true);
+		});
+	}
+
+	function onRuleAdd(btn) {
+		var input = $('#ruleName');
+		var name = input ? input.value.trim() : '';
+		var err = validateRuleInput(name, S.ruleMode);
+		if (err) {
+			toast(ERROR_TEXT[err] || '规则名称不正确', 'error');
+			return;
+		}
+		var main = !!($('#ruleMain') && $('#ruleMain').checked);
+		var child = !!($('#ruleChild') && $('#ruleChild').checked);
+		if (!main && !child) {
+			toast('主进程和子进程至少选择一种清理对象', 'error');
+			return;
+		}
+		withBusy(btn, function () {
+			return api('rule-add', S.ruleMode, name, main ? '1' : '0', child ? '1' : '0').then(function () {
+				if (input) input.value = '';
+				if ($('#ruleMain')) $('#ruleMain').checked = true;
+				if ($('#ruleChild')) $('#ruleChild').checked = true;
+				toast('已添加规则', 'good');
+				return Promise.all([loadRules(true), refreshStatus(true)]);
+			});
+		});
+	}
+
+	function askResetRules() {
+		confirmDialog({
+			title: '还原默认规则？',
+			text: '当前全部进程规则会先自动备份，再替换为 10 条内置规则（5 条启用、5 条默认停用）。\n已选应用和总开关不会改变。',
+			confirmLabel: '还原默认',
+			danger: true,
+			onConfirm: function () {
+				return withBusy($('#btnResetRules'), function () {
+					return api('rules-reset').then(function (text) {
+						var r = parseKV(text);
+						toast('已还原默认规则：启用 ' + (r.active || '0') + ' 条，原规则已备份', 'good');
+						return Promise.all([loadRules(true), refreshStatus(true)]);
+					});
+				});
+			}
+		});
+	}
+
+	function askClearRules() {
+		confirmDialog({
+			title: '清空全部进程规则？',
+			text: '将删除所有进程规则（包括默认规则），已选应用和总开关不受影响。\n清空前会自动生成 JSON 备份，可从备份文件恢复内容。',
+			confirmLabel: '清空规则',
+			danger: true,
+			onConfirm: function () {
+				return withBusy($('#btnClearRules'), function () {
+					return api('rules-clear').then(function (text) {
+						var r = parseKV(text);
+						toast('进程规则已清空，原规则已备份', 'good', 3400);
+						S.pickQuery = '';
+						return Promise.all([loadRules(true), refreshStatus(true)]);
+					});
+				});
+			}
+		});
+	}
+
+	function exportBackup(btn) {
+		return withBusy(btn, function () {
+			return api('backup').then(function (text) {
+				showSheet('backup', { result: parseKV(text) });
+			});
+		});
+	}
+
+	function openPickProcess(btn) {
+		return withBusy(btn, function () {
+			return refreshProcesses(true, true).then(function () {
+				S.pickQuery = '';
+				showSheet('pickProcess');
+			});
+		});
+	}
+
+	function onRuleModeClick(btn) {
+		var mode = btn.getAttribute('data-mode');
+		if (mode !== 'exact' && mode !== 'fuzzy') return;
+		S.ruleMode = mode;
+		updateRuleModeUI();
+	}
+
+	function setLogTab(tab) {
+		if (tab !== 'detail' && tab !== 'simple' && tab !== 'cleaned') return;
+		if (S.logTab === tab) return;
+		S.logTab = tab;
+		renderLogs();
+		refreshLogs(false);
+	}
+
+	function withIconBusy(btn, fn) {
+		if (!btn) return Promise.resolve(fn());
+		if (btn.dataset.busy === '1') return Promise.resolve();
+		var old = btn.innerHTML;
+		btn.dataset.busy = '1';
+		btn.disabled = true;
+		btn.innerHTML = '<span class="spinner"></span>';
+		return Promise.resolve().then(fn).catch(function (e) {
+			toastError(e);
+		}).then(function () {
+			if (btn.isConnected) {
+				btn.innerHTML = old;
+				btn.disabled = false;
+			}
+			delete btn.dataset.busy;
+		});
+	}
+
+	function handleSheetClick(e) {
+		var target = e.target.closest && e.target.closest('[data-action],[data-app-mode],[data-rule-scope-mode],[data-pick-name]');
+		if (!target) return;
+		if (target.hasAttribute('data-pick-name')) {
+			var picked = target.getAttribute('data-pick-name');
+			var ruleInput = $('#ruleName');
+			if (ruleInput) {
+				ruleInput.value = picked;
+				var mainBox = $('#ruleMain');
+				var childBox = $('#ruleChild');
+				if (mainBox && childBox) {
+					if (picked.indexOf(':') >= 0) { mainBox.checked = false; childBox.checked = true; }
+					else { mainBox.checked = true; childBox.checked = true; }
+				}
+				S.pickQuery = '';
+				closeSheet();
+				setTimeout(function () {
+					ruleInput.focus();
+					ruleInput.scrollIntoView({ block: 'center', behavior: 'smooth' });
+				}, 120);
+				toast('已填入进程名与清理对象，确认后点“添加规则”');
+			}
+			return;
+		}
+		var appMode = target.getAttribute('data-app-mode');
+		if (appMode && S.sheet && S.sheet.type === 'app') {
+			setAppFlags(S.sheet.pkg, appMode !== 'child', appMode !== 'main');
+			return;
+		}
+		var ruleScopeMode = target.getAttribute('data-rule-scope-mode');
+		if (ruleScopeMode && S.sheet && S.sheet.type === 'ruleScope') {
+			setRuleScope(S.sheet.id, ruleScopeMode !== 'child', ruleScopeMode !== 'main');
+			return;
+		}
+		var action = target.getAttribute('data-action');
+		if (!action) return;
+		if (action === 'close-sheet') { closeSheet(); return; }
+		if (action === 'sheet-clean-app') {
+			if (S.sheet && S.sheet.type === 'app') askCleanApp(S.sheet.pkg);
+			return;
+		}
+		if (action === 'app-rule-remove') {
+			if (S.sheet && S.sheet.type === 'app') askRemoveAppRule(S.sheet.pkg);
+			return;
+		}
+		if (action === 'sheet-kill-pid') {
+			if (target.dataset.busy === '1') return;
+			target.dataset.busy = '1';
+			target.disabled = true;
+			target.innerHTML = '<span class="spinner"></span>';
+			cleanPidAction(target.getAttribute('data-pid'), target.getAttribute('data-uid'));
+			return;
+		}
+		if (action === 'selfcheck-refresh') { refreshSelfcheck(); return; }
+		if (action === 'selfcheck-open') { openSelfcheck(); return; }
+		if (action === 'sheet-reload') { askReload(); return; }
+		if (action === 'sheet-clean-now') {
+			withBusy(target, function () {
+				return performCleanNow().then(function (res) {
+					var k = toInt(res.killed, 0);
+					toast(k > 0 ? ('已清理 ' + k + ' 个进程 · 释放 ' + fmtKB(res.freed_kb)) : '没有匹配的进程', k > 0 ? 'good' : '');
+					return refreshSelfcheck();
+				});
+			});
+		}
+	}
+
+	function handleSheetChange(e) {
+		var input = e.target.closest && e.target.closest('[data-sheet-app-enabled]');
+		if (input) onAppRuleSwitch(input.getAttribute('data-sheet-app-enabled'), input);
+	}
+
+	function handleDialogClick(e) {
+		var btn = e.target.closest && e.target.closest('[data-dialog]');
+		if (!btn) return;
+		var action = btn.getAttribute('data-dialog');
+		var cb = S.dialogConfirm;
+		if (action === 'cancel') {
+			hideDialog();
+			return;
+		}
+		if (action === 'confirm') {
+			hideDialog();
+			if (cb) {
+				Promise.resolve().then(cb).catch(function (err) { toastError(err); });
+			}
+		}
+	}
+
+	function bindEvents() {
+		$('#navbar').addEventListener('click', function (e) {
+			var btn = e.target.closest('[data-page]');
+			if (btn) setPage(btn.getAttribute('data-page'));
+		});
+
+		$('#modeSegment').addEventListener('click', function (e) {
+			var btn = e.target.closest('.mode-btn');
+			if (btn) changeMode(btn.getAttribute('data-mode'));
+		});
+		$('#masterSwitch').addEventListener('change', function (e) { onMasterChange(e.target); });
+
+		$('#btnSelfcheck').addEventListener('click', openSelfcheck);
+		$('#btnSelfcheckTop').addEventListener('click', openSelfcheck);
+		$('#btnModuleInfo').addEventListener('click', openModuleInfo);
+		$('#btnCleanNow').addEventListener('click', function () { askCleanNow(this); });
+		$('#btnReload').addEventListener('click', askReload);
+		$('#btnCleanApps').addEventListener('click', askCleanApps);
+
+		$('#btnMoreApps').addEventListener('click', function () {
+			S.appLimit += PAGE_SIZE;
+			renderAppList(true);
+			ensureLabelsForVisible(100);
+		});
+		$('#appSearch').addEventListener('input', function (e) {
+			var value = e.target.value;
+			if (S.searchTimer) clearTimeout(S.searchTimer);
+			S.searchTimer = setTimeout(function () {
+				S.appQuery = value;
+				S.appLimit = PAGE_SIZE;
+				renderAppList(true);
+				ensureLabelsForVisible(100);
+			}, 140);
+		});
+		$('#appFilters').addEventListener('click', function (e) {
+			var chip = e.target.closest('.chip');
+			if (!chip) return;
+			var filter = chip.getAttribute('data-filter');
+			S.appFilter = filter;
+			S.appLimit = PAGE_SIZE;
+			$$('#appFilters .chip').forEach(function (c) { c.classList.toggle('active', c === chip); });
+			renderAppList(true);
+			ensureLabelsForVisible(100);
+		});
+		$('#btnRefreshApps').addEventListener('click', function () {
+			var btn = this;
+			withIconBusy(btn, function () {
+				S.labelsAsked = {};
+				S.labelsUnavailable = false;
+				return loadAppsAndProcesses(true).then(function () { return refreshStatus(true); });
+			});
+		});
+		$('#appList').addEventListener('click', function (e) {
+			var actionEl = e.target.closest('[data-action]');
+			var row = e.target.closest('.app-row');
+			if (!actionEl || !row) return;
+			var pkg = row.getAttribute('data-pkg');
+			if (actionEl.getAttribute('data-action') === 'open-app') {
+				S.sheet = { type: 'app', pkg: pkg };
+				renderSheet();
+				openSheetEl();
+			}
+		});
+		$('#appList').addEventListener('change', function (e) {
+			var input = e.target.closest && e.target.closest('[data-app-enabled]');
+			if (!input) return;
+			var row = input.closest('.app-row');
+			if (row) onAppRuleSwitch(row.getAttribute('data-pkg'), input);
+		});
+		$('#btnCleanPid').addEventListener('click', function () {
+			var input = $('#pidInput');
+			var value = input.value.trim();
+			if (!/^[1-9][0-9]{0,6}$/.test(value)) {
+				toast('请输入有效的 PID（纯数字）', 'error');
+				return;
+			}
+			withBusy(this, function () {
+				return cleanPidAction(value, null).then(function (ok) {
+					if (ok && input) input.value = '';
+				});
+			});
+		});
+		$('#pidInput').addEventListener('keydown', function (e) {
+			if (e.key === 'Enter') {
+				e.preventDefault();
+				$('#btnCleanPid').click();
+			}
+		});
+
+		$('#ruleMode').addEventListener('click', function (e) {
+			var btn = e.target.closest('.seg-btn');
+			if (btn) onRuleModeClick(btn);
+		});
+		$('#btnRuleAdd').addEventListener('click', function () { onRuleAdd(this); });
+		$('#ruleName').addEventListener('keydown', function (e) {
+			if (e.key === 'Enter') {
+				e.preventDefault();
+				onRuleAdd($('#btnRuleAdd'));
+			}
+		});
+		$('#btnPickProcess').addEventListener('click', function () { openPickProcess(this); });
+		$('#btnExport').addEventListener('click', function () { exportBackup(this); });
+		$('#btnResetRules').addEventListener('click', askResetRules);
+		$('#btnClearRules').addEventListener('click', askClearRules);
+		$('#btnGoApps').addEventListener('click', function () { setPage('apps'); });
+		$('#ruleList').addEventListener('change', function (e) {
+			var input = e.target.closest('[data-rule-toggle]');
+			if (input) onRuleToggle(input);
+		});
+		$('#ruleList').addEventListener('click', function (e) {
+			var scopeBtn = e.target.closest('[data-rule-scope]');
+			if (scopeBtn) { openRuleScope(scopeBtn.getAttribute('data-rule-scope')); return; }
+			var del = e.target.closest('[data-rule-delete]');
+			if (del) onRuleDelete(del.getAttribute('data-rule-delete'));
+		});
+
+		$('#logTabs').addEventListener('click', function (e) {
+			var btn = e.target.closest('.seg-btn');
+			if (btn) setLogTab(btn.getAttribute('data-log'));
+		});
+		$('#btnRefreshLogs').addEventListener('click', function () {
+			withIconBusy(this, function () { return refreshLogs(false); });
+		});
+		$('#btnExportLogs').addEventListener('click', function () { exportLogs(this); });
+
+		$('#scrim').addEventListener('click', function () { closeSheet(); });
+		$('#sheetBody').addEventListener('click', handleSheetClick);
+		$('#sheetBody').addEventListener('change', handleSheetChange);
+		$('#dialog').addEventListener('click', handleDialogClick);
+		// App icons come from the manager's ksu://icon/ bridge. If a host does
+		// not implement it, remove the failed image and keep the letter tile.
+		document.addEventListener('error', function (e) {
+			if (e.target && e.target.tagName === 'IMG' && e.target.closest && e.target.closest('.app-icon')) {
+				e.target.remove();
+			}
+		}, true);
+
+		document.addEventListener('keydown', function (e) {
+			if (e.key !== 'Escape') return;
+			if (!$('#dialog').hidden) { hideDialog(); return; }
+			if (!$('#sheet').hidden) closeSheet();
+		});
+		document.addEventListener('visibilitychange', function () {
+			if (document.hidden || !S.ready) return;
+			refreshStatus(true);
+			if (S.page === 'apps') refreshProcesses(true);
+			if (S.page === 'logs') refreshLogs(true);
+			if (S.page === 'rules' && !S.rulesLoaded) loadRules(true);
+		});
+	}
+
+	var timersStarted = false;
+	function startTimers() {
+		if (timersStarted) return;
+		timersStarted = true;
+		setInterval(function () { if (!document.hidden) refreshStatus(true); }, 3000);
+		setInterval(tickRuntime, 1000);
+		setInterval(function () {
+			if (!document.hidden && S.page === 'apps') refreshProcesses(true);
+		}, 8000);
+		setInterval(function () {
+			if (!document.hidden && S.page === 'logs') refreshLogs(true);
+		}, 4000);
+	}
+
+	function bootError(e) {
+		var boot = $('#boot');
+		if (!boot) return;
+		boot.innerHTML = '<div class="boot-mark">' + ic('alert') + '</div>' +
+			'<div class="boot-name">无法连接进程哨兵</div>' +
+			'<div class="boot-copy">' + esc(errorText(e)) + '</div>' +
+			'<p class="boot-error">请确认模块已正确安装并在 KernelSU / APatch 内置 WebUI，或通过 KSUWebUIStandalone / WebUI X 打开。</p>' +
+			'<button type="button" class="btn primary" id="bootRetry">重新连接</button>';
+		var btn = $('#bootRetry');
+		if (btn) btn.addEventListener('click', function () { window.location.reload(); });
+	}
+
+	function init() {
+		S.native = Native.available;
+		$('#mockBadge').hidden = Native.available;
+		bindEvents();
+		// First paint must never wait for pm/label scans. Show the shell and
+		// skeletons immediately; only the small status call gates controls.
+		$('#boot').hidden = true;
+		$('#app').hidden = false;
+		$('#app').classList.add('is-connecting');
+		if (!S.native) loadLabels();
+		paintPage(S.page, true);
+		renderAppList();
+		renderRules();
+		renderRuleApps();
+		renderLogs();
+		api('status').then(function (text) {
+			S.statusAt = Date.now();
+			S.connected = true;
+			applyStatus(parseKV(text));
+			S.ready = true;
+			$('#app').classList.remove('is-connecting');
+			startTimers();
+			loadPageData(S.page);
+			// Warm the other two pages after the interactive frame. This keeps
+			// the first paint fast while making later bottom-bar switches hit
+			// already-rendered data.
+			setTimeout(function () {
+				if (!S.ready) return;
+				if (!S.rulesLoaded && !S.fetch.rules) loadRules(true);
+				if (!S.logsLoaded[S.logTab] && !S.fetch.logs) refreshLogs(true);
+				if (!S.appsLoaded && !S.fetch.apps) loadAppsAndProcesses(true);
+			}, 650);
+		}).catch(function (e) {
+			S.ready = false;
+			$('#app').hidden = true;
+			$('#boot').hidden = false;
+			bootError(e);
+		});
+	}
+
+	if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+	else init();
+})();
