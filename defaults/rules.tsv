@@ -1,0 +1,10 @@
+r001	1	exact	com.miui.analytics	1	1
+r002	1	exact	com.miui.analytics:remote	1	1
+r003	1	exact	com.miui.systemAdSolution	1	1
+r004	1	exact	com.miui.msa.global	1	1
+r005	1	exact	com.xiaomi.mipicks	1	1
+r006	0	exact	com.google.android.gms:persistent	1	1
+r007	0	exact	com.google.android.gms:unstable	1	1
+r008	0	exact	com.tencent.mobileqq:MSF	1	1
+r009	0	exact	com.ss.android.ugc.aweme:push	1	1
+r010	0	exact	com.tencent.mm:push	1	1
