@@ -164,6 +164,39 @@
 					</div>
 				</article>
 
+				<article class="card resource-card" id="resourceCard">
+					<div class="section-head">
+						<div>
+							<h2>功耗与内存</h2>
+							<p class="section-sub" id="resourceSummary">看门狗进程 · 每 1 秒刷新</p>
+						</div>
+						<span class="tag primary">实时</span>
+					</div>
+					<div class="metrics resource-metrics">
+						<div class="metric">
+							<span class="metric-label">CPU 占用</span>
+							<strong class="metric-value"><span id="resourceCpu">—</span><small>%</small></strong>
+							<span class="metric-sub">功耗参考</span>
+						</div>
+						<div class="metric">
+							<span class="metric-label">常驻内存</span>
+							<strong class="metric-value"><span id="resourceMem">—</span><small>MB</small></strong>
+							<span class="metric-sub">RSS</span>
+						</div>
+					</div>
+					<div class="resource-charts">
+						<div class="resource-chart-block">
+							<div class="resource-chart-head"><span>CPU 记录</span><span id="resourceCpuPeak">—</span></div>
+							<div class="resource-chart" id="resourceCpuChart"><div class="resource-empty">等待采样…</div></div>
+						</div>
+						<div class="resource-chart-block">
+							<div class="resource-chart-head"><span>内存记录</span><span id="resourceMemPeak">—</span></div>
+							<div class="resource-chart" id="resourceMemChart"><div class="resource-empty">等待采样…</div></div>
+						</div>
+					</div>
+					<p class="resource-note">CPU 占用代表看门狗负载与功耗趋势，内存为常驻 RSS；历史按运行模式采样，界面每 1 秒刷新。</p>
+				</article>
+
 				<article class="card apps-card">
 					<div class="section-head">
 						<div>
@@ -215,7 +248,7 @@
 					<p class="field-note">系统保护进程会被拒绝；输入应用 PID 时无需再填 UID。</p>
 				</article>
 
-				<p class="footer-note">进程哨兵 v1.3.2 · 作者 Fu＆DSH · 数据与规则仅保存在本机</p>
+				<p class="footer-note">进程哨兵 v1.3.3 · 作者 Fu＆DSH · 数据与规则仅保存在本机</p>
 			</section>
 
 			<!-- ============================== 规则 ============================== -->

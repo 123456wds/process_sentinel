@@ -2,7 +2,7 @@
 # Process Sentinel shared library.
 # Target shell: Android mksh (/system/bin/sh). Do not replace with bash.
 
-PC_VERSION="1.3.2"
+PC_VERSION="1.3.3"
 PC_CONFIG_VERSION=2
 PC_POLL_SAVER="${SENTINEL_POLL_SAVER:-10}"
 PC_POLL_BALANCED="${SENTINEL_POLL_BALANCED:-3}"
@@ -34,6 +34,7 @@ PC_DETAIL_LOG="$PC_LOGS/detail.log"
 PC_SIMPLE_LOG="$PC_LOGS/simple.log"
 PC_CLEANED_LOG="$PC_LOGS/cleaned.log"
 PC_DAEMON_LOG="$PC_LOGS/watchdog.log"
+PC_RESOURCE_LOG="$PC_LOGS/resource.log"
 PC_BACKUP_DIR="$PC_DATA_DIR/backups"
 PC_MIGRATION_MARKER="$PC_DATA_DIR/state/.v110-migrated"
 PC_SETUP_MARKER="$PC_DATA_DIR/state/.v130-ready"
@@ -406,12 +407,94 @@ pc_roll_day() {
 # Lock: mkdir is atomic and available on every Android shell.
 # ---------------------------------------------------------------------------
 
+pc_lock_proc_start() {
+	_lps_pid=${1:-}
+	LOCK_PROC_START=""
+	pc_is_uint "$_lps_pid" || return 1
+	[ -r "/proc/$_lps_pid/stat" ] || return 1
+	IFS= read -r _lps_stat < "/proc/$_lps_pid/stat" 2>/dev/null || return 1
+	_lps_rest=${_lps_stat##*) }
+	set -- $_lps_rest
+	pc_is_uint "${20:-}" || return 1
+	LOCK_PROC_START=${20}
+	return 0
+}
+
+pc_lock_process_live() {
+	_lpl_pid=${1:-}
+	pc_is_uint "$_lpl_pid" || return 1
+	kill -0 "$_lpl_pid" 2>/dev/null || return 1
+	[ -r "/proc/$_lpl_pid/stat" ] || return 0
+	IFS= read -r _lpl_stat < "/proc/$_lpl_pid/stat" 2>/dev/null || return 0
+	_lpl_rest=${_lpl_stat##*) }
+	set -- $_lpl_rest
+	case "${1:-}" in
+		Z|X|x) return 1 ;;
+	esac
+	return 0
+}
+
+pc_lock_owner_is_module() {
+	_lom_pid=${1:-}
+	pc_is_uint "$_lom_pid" || return 1
+	[ -r "/proc/$_lom_pid/cmdline" ] || return 1
+	_lom_cmd=$(tr '\0' ' ' < "/proc/$_lom_pid/cmdline" 2>/dev/null)
+	case "$_lom_cmd" in
+		*"watchdog.sh"*|*"pcctl"*) return 0 ;;
+	esac
+	return 1
+}
+
+pc_escape_app_cgroup() {
+	_ea_pid=${1:-}
+	pc_is_uint "$_ea_pid" || return 0
+	[ -r "/proc/$_ea_pid/cgroup" ] || return 0
+	_ea_is_app=0
+	while IFS= read -r _ea_line || [ -n "$_ea_line" ]; do
+		case "$_ea_line" in
+			*:/apps/*) _ea_is_app=1 ;;
+		esac
+	done < "/proc/$_ea_pid/cgroup"
+	[ "$_ea_is_app" = "1" ] || return 0
+	# KernelSU/APatch manager WebUI root shells can keep app cgroup
+	# membership. If the manager process group is reaped, Android kills
+	# long-lived children such as the watchdog. Move our own daemon to the
+	# root cgroup so it behaves like a boot-service daemon.
+	if [ -w /sys/fs/cgroup/cgroup.procs ]; then
+		pc_emit "$_ea_pid" > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+	fi
+	for _ea_root in /dev/cpuset /dev/cpuctl /dev/blkio /dev/freezer /dev/memcg; do
+		[ -w "$_ea_root/cgroup.procs" ] || continue
+		pc_emit "$_ea_pid" > "$_ea_root/cgroup.procs" 2>/dev/null
+	done
+	return 0
+}
+
 pc_lock_acquire() {
 	_la_try=0
+	_la_self_start=""
+	pc_lock_proc_start $$ && _la_self_start=$LOCK_PROC_START
 	while ! mkdir "$PC_LOCK" 2>/dev/null; do
 		_la_owner=""
-		[ -r "$PC_LOCK/pid" ] && IFS= read -r _la_owner < "$PC_LOCK/pid"
-		if [ -n "$_la_owner" ] && ! kill -0 "$_la_owner" 2>/dev/null; then
+		_la_start=""
+		if [ -r "$PC_LOCK/pid" ]; then
+			IFS=' ' read -r _la_owner _la_start < "$PC_LOCK/pid" 2>/dev/null
+		fi
+		_la_stale=0
+		if [ -z "$_la_owner" ]; then
+			[ "$_la_try" -ge 40 ] && _la_stale=1
+		elif ! pc_lock_process_live "$_la_owner"; then
+			_la_stale=1
+		elif [ -n "$_la_start" ]; then
+			if pc_lock_proc_start "$_la_owner"; then
+				[ "$LOCK_PROC_START" = "$_la_start" ] || _la_stale=1
+			fi
+		elif ! pc_lock_owner_is_module "$_la_owner"; then
+			# Legacy lock format (PID only). If that PID was reused by an
+			# unrelated app, it can never be our lock holder.
+			_la_stale=1
+		fi
+		if [ "$_la_stale" = "1" ]; then
 			rm -rf "$PC_LOCK" 2>/dev/null
 			continue
 		fi
@@ -421,11 +504,32 @@ pc_lock_acquire() {
 		fi
 		sleep 0.05
 	done
-	pc_emit "$$" > "$PC_LOCK/pid"
+	if [ -n "$_la_self_start" ]; then
+		pc_emit "$$ $_la_self_start" > "$PC_LOCK/pid" || {
+			rm -rf "$PC_LOCK" 2>/dev/null
+			return 1
+		}
+	else
+		pc_emit "$$" > "$PC_LOCK/pid" || {
+			rm -rf "$PC_LOCK" 2>/dev/null
+			return 1
+		}
+	fi
 	return 0
 }
 
 pc_lock_release() {
+	_lr_owner=""
+	_lr_start=""
+	if [ -r "$PC_LOCK/pid" ]; then
+		IFS=' ' read -r _lr_owner _lr_start < "$PC_LOCK/pid" 2>/dev/null
+	fi
+	[ "$_lr_owner" = "$$" ] || return 0
+	if [ -n "$_lr_start" ]; then
+		_lr_self=""
+		pc_lock_proc_start $$ && _lr_self=$LOCK_PROC_START
+		[ "$_lr_self" = "$_lr_start" ] || return 0
+	fi
 	rm -f "$PC_LOCK/pid" 2>/dev/null
 	rmdir "$PC_LOCK" 2>/dev/null
 	return 0
@@ -458,8 +562,19 @@ pc_log_daemon() {
 	pc_emit "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$PC_DAEMON_LOG"
 }
 
+pc_resource_log_append() {
+	_ra_pid=${1:-$$}
+	_ra_ts=${2:-}
+	pc_is_uint "$_ra_ts" || _ra_ts=$(date +%s)
+	pc_proc_rss_kb "$_ra_pid"
+	_ra_rss=$PI_RSS_KB
+	pc_proc_cpu_ticks "$_ra_pid"
+	_ra_cpu=$PI_CPU_TICKS
+	pc_emit "$_ra_ts	$_ra_pid	$_ra_rss	$_ra_cpu" >> "$PC_RESOURCE_LOG"
+}
+
 pc_rotate_logs() {
-	for _rl_file in "$PC_DETAIL_LOG" "$PC_SIMPLE_LOG" "$PC_CLEANED_LOG" "$PC_DAEMON_LOG"; do
+	for _rl_file in "$PC_DETAIL_LOG" "$PC_SIMPLE_LOG" "$PC_CLEANED_LOG" "$PC_DAEMON_LOG" "$PC_RESOURCE_LOG"; do
 		[ -f "$_rl_file" ] || continue
 		_rl_size=$(wc -c < "$_rl_file" 2>/dev/null) || continue
 		pc_is_uint "$_rl_size" || continue
@@ -1195,6 +1310,7 @@ pc_start_runtime() {
 		return 0
 	fi
 	rm -f "$PC_PID" "$PC_WATCHER_PID" "$PC_WAKE_FIFO" 2>/dev/null
+	: > "$PC_DAEMON_LOG" 2>/dev/null
 	mkfifo "$PC_WAKE_FIFO" 2>/dev/null
 	pc_resolve_shell
 	_sr_sh=$PC_SHELL
@@ -1222,6 +1338,7 @@ fi
 	while [ "$_sr_i" -lt 80 ]; do
 		_sr_new=$(pc_pid_from_file "$PC_PID")
 		if [ -n "$_sr_new" ] && pc_pid_is_watchdog "$_sr_new"; then
+			pc_escape_app_cgroup "$_sr_new"
 			return 0
 		fi
 		sleep 0.05

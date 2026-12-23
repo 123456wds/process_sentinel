@@ -121,7 +121,8 @@ com.example.app	1	0	0
 - `state/watchdog.pid`、`state/watcher.pid`、`state/wake.fifo`：运行期文件。
 - `state/test-procs.tsv`：登记测试进程的 `PID<TAB>启动时间<TAB>进程名`；`state/test-proc.fifo`：测试进程等待超时的 FIFO。二者由测试进程功能按需创建，卸载时清理。
 - `state/reload.info`：最近一次热重载的旧 PID、新 PID、时间和残留计数。
-- `logs/detail.log`、`logs/simple.log`、`logs/cleaned.log`、`logs/watchdog.log`。
+- `logs/detail.log`、`logs/simple.log`、`logs/cleaned.log`、`logs/watchdog.log`、`logs/resource.log`。
+- `logs/resource.log`：看门狗资源采样 `时间<TAB>PID<TAB>RSS_KiB<TAB>CPU_ticks`；`CPU_ticks` 是进程累计 1/100 秒，界面用相邻采样的差值计算 CPU 占用。采样在亮屏主循环中最多每秒一次，省电/均衡模式的实际采样间隔跟随轮询睡眠周期；超过 512 KB 时随其他日志轮转。
 - `logs/detail.log`、`logs/simple.log`：`时间<TAB>[来源]<TAB>消息`。
 - `logs/cleaned.log`：`时间<TAB>PID<TAB>UID<TAB>进程名<TAB>释放KB<TAB>命中项<TAB>来源`。
 
@@ -132,7 +133,7 @@ com.example.app	1	0	0
   "schema": 1,
   "id": "process_sentinel",
   "name": "进程哨兵",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "exportedAt": "2026-12-21T20:00:00+0800",
   "config": { "enabled": true, "mode": "custom", "custom_ms": 500 },
   "rules": [{ "id": "r001", "enabled": true, "mode": "exact", "name": "com.miui.analytics", "main": true, "child": true }],
@@ -170,6 +171,7 @@ WebUI 的所有操作都经过模块内的 `bin/pcctl`；也可以从 root shell
 | `pcctl export-logs` | 导出详细/简洁/已清除进程日志并附看门狗诊断 |
 | `pcctl doctor` | 输出自检信息（系统、root 管理器、inotifyd、背光节点等） |
 | `pcctl logs detail\|simple\|cleaned\|watchdog [n]` | 读取日志尾部 |
+| `pcctl resources [n]` | 输出来自 `logs/resource.log` 的最近 n 条资源采样（时间、PID、RSS、累计 CPU ticks） |
 
 出错时退出码非 0，并输出 `error=<code>`（例如 `protected`、`uid-mismatch`、`busy`、`min-one`）；WebUI 将其映射为中文提示。
 
@@ -219,12 +221,14 @@ process_sentinel/
 官方依据：
 
 - Miuix 文档：<https://compose-miuix-ui.github.io/miuix/zh_CN/guide/colors>、`guide/textstyles`、`components/basic/*`。
-- 主要 token：浅色主色 `#3482FF`、深色 `#277AF7`；浅色页面背景 `#F7F7F7`、卡片 `#FFFFFF`；深色页面背景 `#000000`、卡片 `#242424`；误差色 `#E94634`。
+- 主要 token：浅色主色 `#3482FF`；v1.3.3 起深色主题使用低对比灰黑，页面背景 `#18191C`、卡片 `#232529`、主色 `#3F78D8`、正文 `#D0D4DA`，避免旧版纯黑/纯白的高反差。
 - 卡片和按钮圆角 16dp（源码 `CardDefaults.CornerRadius`、`ButtonDefaults.CornerRadius`）；Switch 使用 50×30dp 轨道、24dp 滑块；底栏为 58px 高度，选中项加粗，未选中降透明度。
 - 文本层级采用 Miuix 的标题/正文/脚注比例：页面大标题 32px、卡片标题 18–21px、正文 14–16px、辅助文字 11–13px，数字使用等宽显示避免跳动。
 - 图标为内联 SVG 线条图标；不加载图标字体或远程资源。字体栈优先 `MiSans`，随后是系统中文无衬线字体。
-- 默认跟随 `prefers-color-scheme`；v1.3.2 起顶栏月亮/太阳按钮可手动切换浅色/深色，设置保存在 localStorage 的 `process_sentinel_theme`，通过 `html[data-theme]` 覆盖主题变量。
-- v1.1.x 起的“添加规则”区域使用更大的 58px 输入框、明确标签与提示、匹配方式分段控件、主/子进程两项独立开关和通栏主按钮；v1.2.0 又给应用规则行加上 Miuix 风格开关，并让进程规则的范围标签可点击修改；v1.3.0 的测试进程卡片复用输入框、范围胶囊和主/次按钮；v1.3.2 将应用规则开关移到规则页、测试进程移到独立底栏“测试”页，并新增模式滑条和顶栏外观按钮。
+- 默认跟随 `prefers-color-scheme`；v1.3.2 起顶栏月亮/太阳按钮可手动切换浅色/深色，设置保存在 localStorage 的 `process_sentinel_theme`，通过 `html[data-theme]` 覆盖主题变量；v1.3.3 调整了深色主题的低对比配色。
+- 看门狗启动后若仍处于管理器 WebUI 的 `/apps/...` cgroup，`pc_escape_app_cgroup` 会把守护进程移到 cgroup 根，避免管理器退出时被一并清理；锁文件记录 PID + `/proc` 启动时间，校验失败时清理脏锁。
+- v1.3.3 新增 `logs/resource.log` 与 WebUI“功耗与内存”卡片：CPU 占用（按累计 ticks 差分）和 RSS 实时曲线，界面每秒刷新，历史记录随看门狗运行采样。
+- v1.1.x 起的“添加规则”区域使用更大的 58px 输入框、明确标签与提示、匹配方式分段控件、主/子进程两项独立开关和通栏主按钮；v1.2.0 又给应用规则行加上 Miuix 风格开关，并让进程规则的范围标签可点击修改；v1.3.0 的测试进程卡片复用输入框、范围胶囊和主/次按钮；v1.3.2 将应用规则开关移到规则页、测试进程移到独立底栏“测试”页，并新增模式滑条和顶栏外观按钮；v1.3.3 在应用页增加资源卡片，使用低对比深色配色。
 
 ## 本地测试
 
@@ -233,7 +237,7 @@ process_sentinel/
 bash tests/test_backend.sh
 ```
 
-当前结果：**152 passed, 0 failed**。覆盖默认行为、任意规则名与逐条主/子范围、应用独立范围与开关、旧三列应用兼容、运行中修改进程规则范围、PID/UID、受保护对象、总开关、测试进程创建/命名/清理/停止/TTL、UID 0 测试进程登记例外与同名校验、自定义 0.1–1.0 秒轮询及实际 0.2 秒节奏、备份 JSON、日志导出、规则清空、旧配置迁移、跨日、日志轮转、亮屏单进程/息屏事件监听生命周期、热重载进程组清理、应用页进程过滤、PTY fd 继承安全和脉冲预算截断。
+当前结果：**158 passed, 0 failed**。覆盖默认行为、任意规则名与逐条主/子范围、应用独立范围与开关、旧三列应用兼容、运行中修改进程规则范围、PID/UID、受保护对象、总开关、测试进程创建/命名/清理/停止/TTL、UID 0 测试进程登记例外与同名校验、自定义 0.1–1.0 秒轮询及实际 0.2 秒节奏、PID 复用/旧格式脏锁清理、看门狗资源采样与 `resources` 命令、备份 JSON、日志导出、规则清空、旧配置迁移、跨日、日志轮转、亮屏单进程/息屏事件监听生命周期、热重载进程组清理、应用页进程过滤、PTY fd 继承安全和脉冲预算截断。
 
 脚本测试使用隔离的临时目录、伪 `/proc`、伪 `getprop/pm/inotifyd`，通过 `SENTINEL_SH` 等环境变量覆盖测试参数；生产默认值为亮屏 10 秒（深度省电）/ 3 秒（均衡高效）/ 0.1–1.0 秒（自定义，默认 0.5 秒）、息屏 1800 秒、脉冲预算 5 秒。
 

@@ -50,6 +50,7 @@ open_wake_fifo() {
 
 cleanup() {
 	kill_watcher
+	pc_lock_release
 	rm -f "$PC_EVENT_STATE" 2>/dev/null
 	if [ "$_fifo_fd_open" = "1" ]; then
 		exec 9>&- 2>/dev/null
@@ -205,6 +206,7 @@ run_pulse_pass() {
 }
 
 _rotate_count=0
+_last_resource_cs=0
 _next_pulse=0
 _watcher_warned=0
 
@@ -263,6 +265,10 @@ while :; do
 			[ "$ENABLED" = "1" ] || break
 			pc_now_cs
 			_now_cs=$NOW_CS
+			if [ "$_last_resource_cs" -le 0 ] || [ $(( _now_cs - _last_resource_cs )) -ge 100 ]; then
+				pc_resource_log_append $$ ""
+				_last_resource_cs=$_now_cs
+			fi
 			if [ "$_now_cs" -ge "$_screen_check_cs" ]; then
 				if ! pc_screen_on; then
 					break

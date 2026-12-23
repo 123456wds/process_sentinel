@@ -7,7 +7,7 @@
 	var MOCK_KEY = 'process_sentinel_mock_v7';
 	var LABEL_CACHE_KEY = 'process_sentinel_labels_v1';
 	var THEME_KEY = 'process_sentinel_theme';
-	var MODULE_VERSION = '1.3.2';
+	var MODULE_VERSION = '1.3.3';
 	var POLL_SAVER = 10;
 	var POLL_BALANCED = 3;
 	var STATUS_REFRESH_MS = 1000;
@@ -458,6 +458,18 @@
 			save();
 			return { ok: 1, killed: killed, freed_kb: freed, scanned: before, duration: 0 };
 		}
+		function mockCpuTicks(sec) {
+			if (!data.running) return 0;
+			var elapsed = Math.max(0, sec - data.started_at);
+			return Math.max(0, Math.floor(elapsed * 2 + 12 * Math.sin(elapsed / 37)));
+		}
+
+		function mockRssKb(sec) {
+			if (!data.running) return 0;
+			var elapsed = Math.max(0, sec - data.started_at);
+			return 2180 + Math.round(55 * Math.sin(elapsed / 53));
+		}
+
 		function statusLines() {
 			var now = nowSec();
 			if (data.today !== todayStr()) {
@@ -477,7 +489,7 @@
 				'rules_total=' + data.rules.length, 'rules_active=' + activeRules().length,
 				'apps_selected=' + appTotal, 'apps_enabled=' + appEnabled,
 				'last_poll=' + data.lastPoll, 'last_clean=' + data.lastClean, 'last_source=' + (data.lastSource || ''),
-				'daemon_rss_kb=' + (data.running ? 2184 : 0), 'daemon_cpu_ticks=' + (data.running ? 3 : 0),
+				'daemon_rss_kb=' + mockRssKb(now), 'daemon_cpu_ticks=' + mockCpuTicks(now),
 				'last_reload_at=' + (data.lastReload ? data.lastReload.at : 0),
 				'last_reload_old=' + (data.lastReload ? data.lastReload.old : ''),
 				'last_reload_new=' + (data.lastReload ? data.lastReload.new : ''),
@@ -686,6 +698,18 @@
 					'cleaned_bytes=' + (data.logs.cleaned.join('\n').length)]);
 			}
 			if (c === 'doctor') return ok(doctorLines());
+			if (c === 'resources') {
+				var resourceCount = toInt(a[0], 180);
+				resourceCount = Math.max(1, Math.min(1000, resourceCount));
+				var resourceRows = [];
+				if (data.running) {
+					var firstAt = Math.max(Math.floor(data.started_at), now - resourceCount + 1);
+					for (var resourceAt = firstAt; resourceAt <= now; resourceAt++) {
+						resourceRows.push([resourceAt, data.pid, mockRssKb(resourceAt), mockCpuTicks(resourceAt)].join('\t'));
+					}
+				}
+				return ok(resourceRows);
+			}
 			if (c === 'logs') {
 				var type = a[0] || 'detail', n = toInt(a[1], 300);
 				var arr = data.logs[type] || [];
@@ -835,6 +859,11 @@
 		doctor: null,
 		sheet: null,
 		selfcheck: { loading: false, error: '', at: 0 },
+		resourceHistory: [],
+		resourcePrev: null,
+		resourceNow: null,
+		resourceAt: 0,
+		resourceFetch: false,
 		pickQuery: '',
 		pendingApps: {},
 		pendingRule: {},
@@ -873,6 +902,162 @@
 		label.textContent = text;
 		chip.classList.remove('on', 'off', 'warn', 'neutral');
 		if (tone) chip.classList.add(tone);
+	}
+
+	function resourcePeakLabel(points, key) {
+		var values = [];
+		(points || []).forEach(function (p) {
+			if (key === 'cpu') {
+				if (typeof p.cpu === 'number' && isFinite(p.cpu)) values.push(p.cpu);
+			} else if (typeof p.rss === 'number' && isFinite(p.rss)) {
+				values.push(p.rss / 1024);
+			}
+		});
+		if (!values.length) return '—';
+		var max = Math.max.apply(null, values);
+		return '峰值 ' + (key === 'cpu' ? (Math.round(max * 10) / 10) + '%' : (Math.round(max * 10) / 10) + ' MB');
+	}
+
+	function sparklineSvg(points, key, cls) {
+		var vals = [];
+		(points || []).forEach(function (p) {
+			if (key === 'cpu') {
+				if (typeof p.cpu === 'number' && isFinite(p.cpu)) vals.push(p.cpu);
+			} else if (typeof p.rss === 'number' && isFinite(p.rss)) {
+				vals.push(p.rss / 1024);
+			}
+		});
+		if (vals.length < 2) return '<div class="resource-empty">等待采样…</div>';
+		var min = Math.min.apply(null, vals);
+		var max = Math.max.apply(null, vals);
+		var lo;
+		var hi;
+		if (key === 'cpu') {
+			lo = 0;
+			hi = Math.max(5, max * 1.2);
+		} else {
+			var span = max - min;
+			lo = Math.max(0, min - Math.max(0.15, span * 0.2));
+			hi = max + Math.max(0.15, span * 0.2);
+		}
+		if (!(hi > lo)) hi = lo + 1;
+		var coords = [];
+		vals.forEach(function (value, i) {
+			var x = (i / (vals.length - 1)) * 320;
+			var y = 60 - ((value - lo) / (hi - lo)) * 56;
+			coords.push({ x: x, y: Math.max(4, Math.min(60, y)) });
+		});
+		var line = coords.map(function (p) { return p.x.toFixed(1) + ',' + p.y.toFixed(1); }).join(' ');
+		var area = '0,64 ' + line + ' 320,64';
+		var last = coords[coords.length - 1];
+		return '<svg class="sparkline ' + cls + '" viewBox="0 0 320 64" preserveAspectRatio="none" aria-hidden="true">' +
+			'<polygon points="' + area + '"></polygon>' +
+			'<polyline points="' + line + '"></polyline>' +
+			'<circle cx="' + last.x.toFixed(1) + '" cy="' + last.y.toFixed(1) + '" r="2.2"></circle>' +
+			'</svg>';
+	}
+
+	function updateResourceCard() {
+		var card = $('#resourceCard');
+		if (!card) return;
+		var running = !!(S.status && S.status.running === '1');
+		var now = S.resourceNow && S.resourceNow.running ? S.resourceNow : null;
+		var currentCpu = now && typeof now.cpuPct === 'number' ? now.cpuPct : null;
+		if (currentCpu === null) {
+			for (var i = S.resourceHistory.length - 1; i >= 0; i--) {
+				if (typeof S.resourceHistory[i].cpu === 'number') {
+					currentCpu = S.resourceHistory[i].cpu;
+					break;
+				}
+			}
+		}
+		setText('resourceSummary', running ? '看门狗进程 · 每 1 秒刷新' : (S.connected ? '看门狗未运行 · 保留历史记录' : '等待看门狗数据…'));
+		setText('resourceCpu', currentCpu !== null ? currentCpu.toFixed(1) : '—');
+		setText('resourceMem', now && now.rssKb > 0 ? (now.rssKb / 1024).toFixed(1) : '—');
+		var history = S.resourceHistory.slice(-120);
+		setText('resourceCpuPeak', running || history.length ? resourcePeakLabel(history, 'cpu') : '—');
+		setText('resourceMemPeak', running || history.length ? resourcePeakLabel(history, 'rss') : '—');
+		var cpuBox = $('#resourceCpuChart');
+		if (cpuBox) cpuBox.innerHTML = sparklineSvg(history, 'cpu', 'spark-cpu');
+		var memBox = $('#resourceMemChart');
+		if (memBox) memBox.innerHTML = sparklineSvg(history, 'rss', 'spark-mem');
+	}
+
+	function applyResourceText(text) {
+		var fetched = [];
+		var prev = null;
+		String(text || '').split(/\r?\n/).forEach(function (line) {
+			if (!line) return;
+			var fields = line.split('\t');
+			if (fields.length < 4) return;
+			var t = toInt(fields[0], 0);
+			var pid = toInt(fields[1], 0);
+			var rss = toInt(fields[2], 0);
+			var ticks = toInt(fields[3], 0);
+			if (!t || !pid) return;
+			var cpu = null;
+			if (prev && prev.pid === pid && t > prev.t && ticks >= prev.ticks) {
+				var value = (ticks - prev.ticks) / (t - prev.t);
+				if (isFinite(value) && value >= 0) cpu = Math.min(100, value);
+			}
+			var point = { t: t, pid: pid, rss: rss, ticks: ticks, cpu: cpu };
+			fetched.push(point);
+			prev = point;
+		});
+		if (!fetched.length) return;
+		var merged = {};
+		S.resourceHistory.concat(fetched).forEach(function (p) {
+			if (p && p.t && p.pid) merged[p.pid + ':' + p.t] = p;
+		});
+		S.resourceHistory = Object.keys(merged).map(function (key) { return merged[key]; }).sort(function (a, b) {
+			return a.t - b.t || a.pid - b.pid;
+		}).slice(-240);
+		var last = fetched[fetched.length - 1];
+		if (last && (!S.resourcePrev || last.t >= S.resourcePrev.t)) {
+			S.resourcePrev = { pid: last.pid, ticks: last.ticks, t: last.t };
+		}
+	}
+
+	function loadResourceHistory() {
+		if (S.resourceFetch) return Promise.resolve();
+		S.resourceFetch = true;
+		return api('resources', '180').then(function (text) {
+			applyResourceText(text);
+			S.resourceAt = Date.now();
+			updateResourceCard();
+		}).catch(function () {
+			S.resourceAt = Date.now();
+		}).then(function () {
+			S.resourceFetch = false;
+		});
+	}
+
+	function noteResourceStatus(st) {
+		var running = st.running === '1';
+		var now = toInt(st.now, Math.floor(Date.now() / 1000));
+		if (!running) {
+			S.resourceNow = { running: false, t: now };
+			S.resourcePrev = null;
+			return;
+		}
+		var pid = toInt(st.pid, 0);
+		var ticks = toInt(st.daemon_cpu_ticks, 0);
+		var rss = toInt(st.daemon_rss_kb, 0);
+		var cpu = null;
+		var prev = S.resourcePrev;
+		if (prev && prev.pid === pid && now > prev.t && ticks >= prev.ticks) {
+			var value = (ticks - prev.ticks) / (now - prev.t);
+			if (isFinite(value) && value >= 0) cpu = Math.min(100, value);
+		}
+		S.resourceNow = { running: true, pid: pid, rssKb: rss, cpuPct: cpu, t: now };
+		S.resourcePrev = { pid: pid, ticks: ticks, t: now };
+		if (cpu !== null || rss > 0) {
+			var last = S.resourceHistory[S.resourceHistory.length - 1];
+			if (!last || last.t < now || last.pid !== pid) {
+				S.resourceHistory.push({ t: now, pid: pid, rss: rss, ticks: ticks, cpu: cpu });
+				if (S.resourceHistory.length > 240) S.resourceHistory.splice(0, S.resourceHistory.length - 240);
+			}
+		}
 	}
 
 	function applyStatus(st) {
@@ -950,13 +1135,15 @@
 		setText('metricRuntimeSub', running ? 'PID ' + (st.pid || '—') : (enabled ? '看门狗待启动' : '总开关已关闭'));
 		setText('selfcheckUpdated', '最近同步 ' + fmtClock(S.statusAt / 1000) + ' · 每 1 秒自动刷新');
 
+		noteResourceStatus(st);
 		var res = '看门狗未运行 · 等待启动';
 		if (running) {
-			var cpu = toInt(st.daemon_cpu_ticks, 0) / 100;
+			var cpuNow = S.resourceNow && typeof S.resourceNow.cpuPct === 'number' ? S.resourceNow.cpuPct.toFixed(1) + '%' : '—';
 			res = '看门狗 ' + (toInt(st.daemon_rss_kb, 0) ? fmtKB(st.daemon_rss_kb) : '—') +
-				' 内存 · CPU 累计 ' + cpu.toFixed(2) + ' s';
+				' 内存 · CPU ' + cpuNow;
 		}
 		setText('resourceLine', res);
+		updateResourceCard();
 		tickRuntime();
 	}
 
@@ -3110,6 +3297,7 @@
 		document.addEventListener('visibilitychange', function () {
 			if (document.hidden || !S.ready) return;
 			refreshStatus(true);
+			if (S.page === 'apps') loadResourceHistory();
 			if (S.page === 'apps') refreshProcesses(true);
 			if (S.page === 'logs') refreshLogs(true);
 			if (S.page === 'rules' && !S.rulesLoaded) loadRules(true);
@@ -3166,6 +3354,7 @@
 			$('#app').classList.remove('is-connecting');
 			startTimers();
 			loadPageData(S.page);
+			loadResourceHistory();
 			// Warm the other two pages after the interactive frame. This keeps
 			// the first paint fast while making later bottom-bar switches hit
 			// already-rendered data.

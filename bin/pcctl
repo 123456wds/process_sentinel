@@ -840,6 +840,15 @@ cmd_logs() {
 	tail -n "$_n" "$_file" 2>/dev/null
 }
 
+cmd_resources() {
+	_rn=${1:-180}
+	pc_is_uint "$_rn" || _rn=180
+	[ "$_rn" -ge 1 ] || _rn=1
+	[ "$_rn" -le 1000 ] || _rn=1000
+	[ -r "$PC_RESOURCE_LOG" ] || return 0
+	tail -n "$_rn" "$PC_RESOURCE_LOG" 2>/dev/null
+}
+
 pc_ensure_data || fail "data-init-failed"
 
 _cmd=${1:-status}
@@ -881,6 +890,7 @@ case "$_cmd" in
 	export-logs) cmd_export_logs ;;
 	doctor) cmd_doctor ;;
 	logs) cmd_logs "$@" ;;
+	resources) cmd_resources "$@" ;;
 	version) printf '%s\n' "$PC_VERSION" ;;
 	*) fail "unknown-command" ;;
 esac
