@@ -31,6 +31,7 @@
 		<symbol id="i-check" viewBox="0 0 24 24"><path d="m5.5 12.5 4.1 4.1 8.9-9.2"/></symbol>
 		<symbol id="i-memory" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/><path d="M9.5 3.5v3"/><path d="M14.5 3.5v3"/><path d="M9.5 17.5v3"/><path d="M14.5 17.5v3"/><path d="M3.5 9.5h3"/><path d="M3.5 14.5h3"/><path d="M17.5 9.5h3"/><path d="M17.5 14.5h3"/></symbol>
 		<symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3.5v11"/><path d="m8 11 4 4 4-4"/><path d="M4.5 19.5h15"/></symbol>
+		<symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 20.5v-11"/><path d="m8 13 4-4 4 4"/><path d="M4.5 4.5h15"/></symbol>
 		<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="M5 12h14"/></symbol>
 		<symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.2v13.6L19 12 8 5.2Z"/></symbol>
 		<symbol id="i-moon" viewBox="0 0 24 24"><path d="M19.5 14.2A8 8 0 0 1 9.8 4.5 8.1 8.1 0 1 0 19.5 14.2Z"/></symbol>
@@ -74,12 +75,12 @@
 		</header>
 
 		<main id="main">
-			<!-- ============================== 应用 ============================== -->
-			<section class="page" id="page-apps" data-page="apps">
+			<!-- ============================== 清理中心 ============================== -->
+			<section class="page" id="page-clean" data-page="clean">
 				<div class="page-head">
 					<div>
-						<h1 class="page-title">应用</h1>
-						<p class="page-sub">按策略或规则清理应用进程</p>
+						<h1 class="page-title">清理中心</h1>
+						<p class="page-sub">自动清理与保守模式</p>
 					</div>
 					<div class="live-chip" id="liveChip"><i></i><span id="liveText">连接中</span></div>
 				</div>
@@ -128,10 +129,10 @@
 				<article class="card clean-strategy-card" id="cleanStrategyCard">
 					<div class="section-head">
 						<div>
-							<h2>清理策略</h2>
+							<h2>保守模式</h2>
 							<p class="section-sub" id="cleanStrategySummary">按规则 · 由各条规则决定范围</p>
 						</div>
-						<span class="tag" id="cleanPolicyTag">规则模式</span>
+						<span class="tag" id="cleanPolicyTag">保守</span>
 					</div>
 					<div class="mode-segment clean-preset-segment" id="cleanPresetSegment" role="group" aria-label="清理方式">
 						<button type="button" class="mode-btn" data-clean-preset="normal" aria-pressed="false">
@@ -164,79 +165,17 @@
 					<p class="field-note">普通清理：只处理用户安装的应用。深度清理：还会处理未被保护的系统应用。按规则：使用进程规则与应用规则。</p>
 				</article>
 
-				<article class="card selfcheck-card" id="selfcheckCard">
-					<div class="section-head">
-						<div>
-							<h2>自检</h2>
-							<p class="section-sub" id="selfcheckUpdated">实时读取看门狗状态</p>
-						</div>
-						<button class="text-btn" id="btnSelfcheck" type="button">运行自检</button>
-					</div>
-					<div class="metrics">
-						<div class="metric">
-							<span class="metric-label">今日清除</span>
-							<strong class="metric-value"><span id="metricKills">—</span><small>个</small></strong>
-							<span class="metric-sub" id="metricKillsSub">释放 0.0 MB</span>
-						</div>
-						<div class="metric">
-							<span class="metric-label">规则数</span>
-							<strong class="metric-value"><span id="metricRules">—</span><small id="metricRulesTotal"></small></strong>
-							<span class="metric-sub" id="metricRulesSub">已启用 / 全部</span>
-						</div>
-						<div class="metric">
-							<span class="metric-label">运行时间</span>
-							<strong class="metric-value metric-time" id="metricRuntime">—</strong>
-							<span class="metric-sub" id="metricRuntimeSub">看门狗未运行</span>
-						</div>
-					</div>
-					<div class="resource-line">
-						<span class="resource-icon"><svg class="icon"><use href="#i-memory"></use></svg></span>
-						<span id="resourceLine">等待看门狗数据…</span>
-					</div>
-					<div class="selfcheck-actions">
-						<button class="btn secondary" id="btnReload" type="button">
-							<svg class="icon"><use href="#i-refresh"></use></svg><span>热重载</span>
-						</button>
-						<button class="btn primary" id="btnCleanNow" type="button">
-							<svg class="icon"><use href="#i-bolt"></use></svg><span id="btnCleanNowLabel">按规则清除</span>
-						</button>
-					</div>
-				</article>
+				<p class="footer-note">自动清理只使用保守模式；完全模式只能手动执行</p>
+			</section>
 
-
-
-				<article class="card resource-card" id="resourceCard">
-					<div class="section-head">
-						<div>
-							<h2>功耗与内存</h2>
-							<p class="section-sub" id="resourceSummary">看门狗进程 · 每 1 秒刷新</p>
-						</div>
-						<span class="tag primary">实时</span>
+			<!-- ============================== 应用进程 ============================== -->
+			<section class="page" id="page-apps" data-page="apps" hidden>
+				<div class="page-head">
+					<div>
+						<h1 class="page-title">应用进程</h1>
+						<p class="page-sub">查看应用，快捷设置规则</p>
 					</div>
-					<div class="metrics resource-metrics">
-						<div class="metric">
-							<span class="metric-label">CPU 占用</span>
-							<strong class="metric-value"><span id="resourceCpu">—</span><small>%</small></strong>
-							<span class="metric-sub">功耗参考</span>
-						</div>
-						<div class="metric">
-							<span class="metric-label">常驻内存</span>
-							<strong class="metric-value"><span id="resourceMem">—</span><small>MB</small></strong>
-							<span class="metric-sub">RSS</span>
-						</div>
-					</div>
-					<div class="resource-charts">
-						<div class="resource-chart-block">
-							<div class="resource-chart-head"><span>CPU 记录</span><span id="resourceCpuPeak">—</span></div>
-							<div class="resource-chart" id="resourceCpuChart"><div class="resource-empty">等待采样…</div></div>
-						</div>
-						<div class="resource-chart-block">
-							<div class="resource-chart-head"><span>内存记录</span><span id="resourceMemPeak">—</span></div>
-							<div class="resource-chart" id="resourceMemChart"><div class="resource-empty">等待采样…</div></div>
-						</div>
-					</div>
-					<p class="resource-note">CPU 占用代表看门狗负载与功耗趋势，内存为常驻 RSS；历史按运行模式采样，界面每 1 秒刷新。</p>
-				</article>
+				</div>
 
 				<article class="card apps-card">
 					<div class="section-head">
@@ -249,7 +188,7 @@
 
 					<div class="callout info app-scope-note">
 						<svg class="icon"><use href="#i-info"></use></svg>
-						<p>应用规则的<b>开关已移到规则页</b>；这里用于查看运行中的应用。点应用行可调整现有规则的范围，或直接手动清理。</p>
+						<p>点右侧“规则”可快速添加应用规则；点应用行可查看运行中的进程、调整范围或直接手动清理。</p>
 					</div>
 
 					<div class="search-row">
@@ -272,32 +211,15 @@
 					<button class="btn ghost full" id="btnMoreApps" type="button" hidden>显示更多应用</button>
 				</article>
 
-				<article class="card pid-card">
-					<div class="section-head">
-						<div>
-							<h2>按 PID 清理</h2>
-							<p class="section-sub">只结束这一次，不会写入自动规则</p>
-						</div>
-					</div>
-					<div class="pid-form">
-						<label class="input-box">
-							<span>PID</span>
-							<input id="pidInput" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength="7" placeholder="输入应用进程 PID">
-						</label>
-						<button class="btn primary" id="btnCleanPid" type="button">清理</button>
-					</div>
-					<p class="field-note">系统保护进程会被拒绝；输入应用 PID 时无需再填 UID。</p>
-				</article>
-
-				<p class="footer-note">进程哨兵 v1.3.4 · 作者 Fu＆DSH · 数据与规则仅保存在本机</p>
+				<p class="footer-note">应用规则会立即保存；点右侧“+规则”可快速加入</p>
 			</section>
 
-			<!-- ============================== 规则 ============================== -->
+			<!-- ============================== 规则名单 ============================== -->
 			<section class="page" id="page-rules" data-page="rules" hidden>
 				<div class="page-head">
 					<div>
-						<h1 class="page-title">规则</h1>
-						<p class="page-sub">完全匹配或模糊匹配，由你决定清理范围</p>
+						<h1 class="page-title">规则名单</h1>
+						<p class="page-sub">进程规则、应用规则与不清理名单</p>
 					</div>
 					<div class="live-chip neutral"><i></i><span id="rulesLive">已同步</span></div>
 				</div>
@@ -311,7 +233,10 @@
 					</div>
 					<div class="rule-tools">
 						<button class="btn secondary compact" id="btnExport" type="button">
-							<svg class="icon"><use href="#i-download"></use></svg><span>导出备份</span>
+							<svg class="icon"><use href="#i-download"></use></svg><span>导出配置</span>
+						</button>
+						<button class="btn secondary compact" id="btnImport" type="button">
+							<svg class="icon"><use href="#i-upload"></use></svg><span>导入配置</span>
 						</button>
 						<button class="btn secondary compact danger-text" id="btnResetRules" type="button">
 							<svg class="icon"><use href="#i-refresh"></use></svg><span>还原默认</span>
@@ -369,15 +294,37 @@
 					</div>
 					<div id="ruleApps" class="rule-apps"></div>
 				</article>
-				<p class="footer-note">应用规则开关和范围会自动保存；还原默认只会替换进程规则</p>
+
+				<article class="card keep-card" id="keepCard">
+					<div class="section-head">
+						<div>
+							<h2>不清理名单</h2>
+							<p class="section-sub" id="keepSummary">正在读取名单…</p>
+						</div>
+						<button class="text-btn" id="btnPickKeep" type="button">
+							<svg class="icon"><use href="#i-plus"></use></svg><span>从运行进程选择</span>
+						</button>
+					</div>
+					<div class="keep-add-row">
+						<label class="input-box">
+							<span>进程名</span>
+							<input id="keepName" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="例如 com.tencent.mm:push">
+						</label>
+						<button class="btn primary compact" id="btnKeepAdd" type="button">添加</button>
+					</div>
+					<div id="keepList" class="keep-list" aria-live="polite"></div>
+					<p class="field-note">只对普通/深度清理生效，按完整进程名精确匹配；只保留某个子进程时，不要填它的应用主进程名。按规则与完全模式不受此名单影响。</p>
+				</article>
+
+				<p class="footer-note">长按规则可多选并批量启用/停用或调整主/子进程范围</p>
 			</section>
 
-			<!-- ============================== 测试 ============================== -->
-			<section class="page" id="page-test" data-page="test" hidden>
+			<!-- ============================== 工具测试 ============================== -->
+			<section class="page" id="page-tools" data-page="tools" hidden>
 				<div class="page-head">
 					<div>
-						<h1 class="page-title">测试</h1>
-						<p class="page-sub">创建临时进程，验证规则与主/子进程范围</p>
+						<h1 class="page-title">工具测试</h1>
+						<p class="page-sub">测试进程、完全模式与 PID 清理</p>
 					</div>
 				</div>
 
@@ -409,20 +356,127 @@
 							</button>
 						</div>
 					</div>
-					<p class="field-note">会真实启动以 root UID 运行的测试进程；基础名不含 <code>:</code> 或 <code>/</code>，子进程名为“基础名:child”。创建后在规则页添加匹配规则，或为同名包选择应用规则，再执行清理即可验证；系统保护名仍不会清理。测试进程 15 分钟后自动退出，也可点“结束测试进程”。</p>
+					<p class="field-note">会真实启动以 root UID 运行的测试进程；基础名不含 <code>:</code> 或 <code>/</code>，子进程名为“基础名:child”。创建后在“规则名单”添加匹配规则，或为同名包选择应用规则，再执行清理即可验证；系统保护名仍不会清理。测试进程 15 分钟后自动退出，也可点“结束测试进程”。</p>
 				</article>
-				<p class="footer-note">测试进程独立于自动清理总开关；关闭总开关不会结束已创建的测试进程</p>
+
+				<article class="card full-mode-card" id="fullModeCard">
+					<div class="section-head">
+						<div>
+							<h2>完全模式（手动）</h2>
+							<p class="section-sub">仅手动选择并执行，不参与自动清理</p>
+						</div>
+						<span class="tag error">高风险</span>
+					</div>
+					<div class="callout error">
+						<svg class="icon"><use href="#i-alert"></use></svg>
+						<p><b>免责声明：</b>完全模式可以结束任意进程，包括系统、原生、root、桌面、管理器以及模块自身相关进程；可能导致设备立即重启、数据丢失、系统功能异常或无法操作。请自行核对 PID、启动时间与 UID；风险与后果由使用者承担。</p>
+					</div>
+					<button class="btn danger-fill full" id="btnFullMode" type="button">
+						<svg class="icon"><use href="#i-alert"></use></svg><span>进入完全模式…</span>
+					</button>
+					<p class="field-note">开启需要连续两次确认；进入后只展示进程列表，不会自动清理。没有命令行的内核线程不会列出。结束操作会由独立助手在执行前再次校验 PID 启动时间与 UID。</p>
+				</article>
+
+				<article class="card pid-card">
+					<div class="section-head">
+						<div>
+							<h2>按 PID 清理</h2>
+							<p class="section-sub">只结束这一次，不会写入自动规则</p>
+						</div>
+					</div>
+					<div class="pid-form">
+						<label class="input-box">
+							<span>PID</span>
+							<input id="pidInput" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength="7" placeholder="输入应用进程 PID">
+						</label>
+						<button class="btn primary" id="btnCleanPid" type="button">清理</button>
+					</div>
+					<p class="field-note">系统保护进程会被拒绝；输入应用 PID 时无需再填 UID。</p>
+				</article>
+
+				<p class="footer-note">完全模式仅手动选择，执行前再次校验；测试进程独立于自动清理总开关</p>
 			</section>
 
-			<!-- ============================== 日志 ============================== -->
+			<!-- ============================== 监控日志 ============================== -->
 			<section class="page" id="page-logs" data-page="logs" hidden>
 				<div class="page-head">
 					<div>
-						<h1 class="page-title">日志</h1>
-						<p class="page-sub">清理记录与看门狗运行轨迹</p>
+						<h1 class="page-title">监控日志</h1>
+						<p class="page-sub">自检、功耗内存与日志</p>
 					</div>
-					<div class="live-chip neutral"><i></i><span>自动刷新</span></div>
 				</div>
+
+				<article class="card selfcheck-card" id="selfcheckCard">
+					<div class="section-head">
+						<div>
+							<h2>自检</h2>
+							<p class="section-sub" id="selfcheckUpdated">实时读取看门狗状态</p>
+						</div>
+						<button class="text-btn" id="btnSelfcheck" type="button">运行自检</button>
+					</div>
+					<div class="metrics">
+						<div class="metric">
+							<span class="metric-label">今日清除</span>
+							<strong class="metric-value"><span id="metricKills">—</span><small>个</small></strong>
+							<span class="metric-sub" id="metricKillsSub">释放 0.0 MB</span>
+						</div>
+						<div class="metric">
+							<span class="metric-label">规则数</span>
+							<strong class="metric-value"><span id="metricRules">—</span><small id="metricRulesTotal"></small></strong>
+							<span class="metric-sub" id="metricRulesSub">已启用 / 全部</span>
+						</div>
+						<div class="metric">
+							<span class="metric-label">运行时间</span>
+							<strong class="metric-value metric-time" id="metricRuntime">—</strong>
+							<span class="metric-sub" id="metricRuntimeSub">看门狗未运行</span>
+						</div>
+					</div>
+					<div class="resource-line">
+						<span class="resource-icon"><svg class="icon"><use href="#i-memory"></use></svg></span>
+						<span id="resourceLine">等待看门狗数据…</span>
+					</div>
+					<div class="selfcheck-actions">
+						<button class="btn secondary" id="btnReload" type="button">
+							<svg class="icon"><use href="#i-refresh"></use></svg><span>热重载</span>
+						</button>
+						<button class="btn primary" id="btnCleanNow" type="button">
+							<svg class="icon"><use href="#i-bolt"></use></svg><span id="btnCleanNowLabel">按规则清除</span>
+						</button>
+					</div>
+				</article>
+
+				<article class="card resource-card" id="resourceCard">
+					<div class="section-head">
+						<div>
+							<h2>功耗与内存</h2>
+							<p class="section-sub" id="resourceSummary">看门狗进程 · 每 1 秒刷新</p>
+						</div>
+						<span class="tag primary">实时</span>
+					</div>
+					<div class="metrics resource-metrics">
+						<div class="metric">
+							<span class="metric-label">CPU 占用</span>
+							<strong class="metric-value"><span id="resourceCpu">—</span><small>%</small></strong>
+							<span class="metric-sub">功耗参考</span>
+						</div>
+						<div class="metric">
+							<span class="metric-label">常驻内存</span>
+							<strong class="metric-value"><span id="resourceMem">—</span><small>MB</small></strong>
+							<span class="metric-sub">RSS</span>
+						</div>
+					</div>
+					<div class="resource-charts">
+						<div class="resource-chart-block">
+							<div class="resource-chart-head"><span>CPU 记录</span><span id="resourceCpuPeak">—</span></div>
+							<div class="resource-chart" id="resourceCpuChart"><div class="resource-empty">等待采样…</div></div>
+						</div>
+						<div class="resource-chart-block">
+							<div class="resource-chart-head"><span>内存记录</span><span id="resourceMemPeak">—</span></div>
+							<div class="resource-chart" id="resourceMemChart"><div class="resource-empty">等待采样…</div></div>
+						</div>
+					</div>
+					<p class="resource-note">CPU 占用代表看门狗负载与功耗趋势，内存为常驻 RSS；历史按运行模式采样，界面每 1 秒刷新。</p>
+				</article>
 
 				<article class="card logs-card">
 					<div class="segmented log-tabs" id="logTabs" role="tablist" aria-label="日志类型">
@@ -443,26 +497,45 @@
 					</div>
 					<div id="logList" class="log-list" aria-live="polite"></div>
 				</article>
-				<p class="footer-note">日志自动轮转；导出会包含详细、简洁、已清除进程三种视图，并附带看门狗诊断日志</p>
+
+				<p class="footer-note">日志自动轮转；导出包含详细、简洁、已清除进程三种视图并附看门狗诊断日志</p>
 			</section>
 		</main>
 
+		<div class="rule-selection-bar" id="ruleSelectionBar" hidden>
+			<div class="rule-selection-head">
+				<span><b id="ruleSelectionCount">已选 0</b><small id="ruleSelectionType"></small></span>
+				<button type="button" class="text-btn" id="btnRuleSelectionCancel">取消</button>
+			</div>
+			<div class="rule-selection-actions">
+				<button type="button" class="selection-action" data-rule-bulk="enable">启用</button>
+				<button type="button" class="selection-action" data-rule-bulk="disable">停用</button>
+				<button type="button" class="selection-action" data-rule-bulk="main">仅主进程</button>
+				<button type="button" class="selection-action" data-rule-bulk="child">仅子进程</button>
+				<button type="button" class="selection-action" data-rule-bulk="both">主+子</button>
+			</div>
+		</div>
+
 		<nav class="navbar" id="navbar" aria-label="主导航">
-			<button type="button" class="nav-item active" data-page="apps" aria-current="page">
+			<button type="button" class="nav-item active" data-page="clean" aria-current="page">
+				<span class="nav-icon"><svg class="icon"><use href="#i-bolt"></use></svg></span>
+				<span class="nav-label">清理中心</span>
+			</button>
+			<button type="button" class="nav-item" data-page="apps">
 				<span class="nav-icon"><svg class="icon"><use href="#i-apps"></use></svg></span>
-				<span class="nav-label">应用</span>
+				<span class="nav-label">应用进程</span>
 			</button>
 			<button type="button" class="nav-item" data-page="rules">
 				<span class="nav-icon"><svg class="icon"><use href="#i-rules"></use></svg></span>
-				<span class="nav-label">规则</span>
+				<span class="nav-label">规则名单</span>
 			</button>
-			<button type="button" class="nav-item" data-page="test">
+			<button type="button" class="nav-item" data-page="tools">
 				<span class="nav-icon"><svg class="icon"><use href="#i-flask"></use></svg></span>
-				<span class="nav-label">测试</span>
+				<span class="nav-label">工具测试</span>
 			</button>
 			<button type="button" class="nav-item" data-page="logs">
 				<span class="nav-icon"><svg class="icon"><use href="#i-logs"></use></svg></span>
-				<span class="nav-label">日志</span>
+				<span class="nav-label">监控日志</span>
 			</button>
 		</nav>
 

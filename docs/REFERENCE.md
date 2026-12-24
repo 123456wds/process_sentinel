@@ -22,7 +22,8 @@ init
 
 - 省电模式每 10 秒一轮，均衡模式每 5 秒一轮；自定义模式用滑条在 0.1–1.0 秒之间调整（每秒 10 次到每秒 1 次），配置字段为 `CUSTOM_MS`。
 - 看门狗用 `/proc/uptime` 的厘秒时间统一调度（`pc_now_cs`）；自定义模式最低 0.1 秒，省电/均衡使用 10 秒/5 秒间隔。状态锁忙时单轮清理失败会退避 1 秒，避免高频空转。
-- 自动轮询使用增量 PID 扫描：初次、策略/规则变化、全量周期到达（默认 60 秒）时重新检查全部进程；其余轮次只处理新出现的 PID。`state/scan.dirty` 由规则/应用/策略/包缓存写入，下一次自动轮询会触发全量扫描。`pc_clean_pass` 的 `PASS` 日志带 `preset=... full=... cache=...`。
+- 自动轮询使用增量 PID 扫描：初次、策略/规则变化、全量周期到达（v1.3.5 默认 300 秒）时重新检查全部进程；其余轮次只处理新出现的 PID。`state/scan.dirty` 由规则/应用/策略/包缓存/名单写入，下一次自动轮询会触发全量扫描。`pc_clean_pass` 的 `PASS` 日志带 `preset=... full=... cache=... skipped=...`。
+- v1.3.5 增加 `/proc/loadavg` 最后创建 PID 门控：自动轮询（`source=auto`）中若该值未变且不处于全量轮次，整轮 `/proc` 扫描和规则/应用/名单加载都会跳过；跳过的 PASS 日志写 `skipped=1`。手动、应用、PID 与息屏脉冲不走该缓存。
 - 亮屏时只有一个看门狗进程，通过 FIFO 的定时读取（可读背光节点时每 5 秒，否则每 30 秒）重新确认屏幕状态；设备本来就处于唤醒状态，这次检查只是 `getprop` 或一次文件读取。
 - 检测到屏幕关闭后才启动 `inotifyd`；因此亮屏使用期间不会因自适应亮度写入而反复唤醒 shell 回调。
 
@@ -43,7 +44,7 @@ init
 
 ### 可测量项
 
-`pcctl status` 提供 `running`、`pid`、`daemon_rss_kb`、`daemon_cpu_ticks`、`phase`、`screen`、`today_*`、`custom_ms`、`clean_preset`、`clean_target` 和 `test_procs`（仍存活且登记匹配的测试进程数）。自定义模式的 `poll_interval` 是小数秒（如 `0.5`）。自检页直接显示这些值。`daemon_cpu_ticks` 单位为 1/100 秒（Android 常见的 `USER_HZ=100`）。
+`pcctl status` 提供 `running`、`pid`、`daemon_rss_kb`、`daemon_cpu_ticks`、`phase`、`screen`、`today_*`、`custom_ms`、`clean_preset`、`clean_target`、`keep_total` 和 `test_procs`（仍存活且登记匹配的测试进程数）。自定义模式的 `poll_interval` 是小数秒（如 `0.5`）。自检页直接显示这些值。`daemon_cpu_ticks` 单位为 1/100 秒（Android 常见的 `USER_HZ=100`）。
 
 本地模拟测试中看门狗常驻约 2 MB RSS；这是开发容器中的结果，不是对真实手机续航的承诺。真机测量与验收步骤见 [`docs/VERIFICATION.md`](VERIFICATION.md)。
 
@@ -61,7 +62,7 @@ init
 - `pcctl status`：约 **200 ms → 20 ms** 每次。
 - `pcctl processes all`：约 **80 ms → 14 ms** 每次；应用页的 `processes apps` 在进程数多时更省。
 - 在上述 v1.1.1 基线（亮屏 180/45 秒轮询）下空闲 40 秒：看门狗累计 CPU 约 **0.04 秒**（约单核 0.1%）；亮屏时总常驻脚本由“看门狗 + inotifyd”变为只有看门狗，约 **4.5 MB → 2.2–2.7 MB**。息屏时才会增加约 1.9 MB 的事件监听进程（不同系统的 inotifyd 实现会有差异）。
-- **自 v1.2.0 改为秒级亮屏轮询、v1.3.2 又加入最低 0.1 秒的自定义模式后，自动清理扫描的频率可大幅提高，CPU 会明显高于上述基线**；上面的内存与单次命令耗时结论仍成立，但不能再把 v1.1.1 的空闲 CPU 数值当作当前版本的亮屏功耗。v1.3.4 的增量扫描、60 秒全量兜底与包缓存，以及均衡模式改为 5 秒，都是为降低自动清理空转开销而做的；自定义模式尤其不应作为默认日常模式。
+- **自 v1.2.0 改为秒级亮屏轮询、v1.3.2 又加入最低 0.1 秒的自定义模式后，自动清理扫描的频率可大幅提高，CPU 会明显高于上述基线**；上面的内存与单次命令耗时结论仍成立，但不能再把 v1.1.1 的空闲 CPU 数值当作当前版本的亮屏功耗。v1.3.4 的增量扫描与包缓存、均衡模式改为 5 秒，以及 v1.3.5 的 loadavg 门控与 300 秒全量兜底，都是为降低自动清理空转开销而做的；自定义模式尤其不应作为默认日常模式。
 - 本地合成 1000 个应用进程的 `/proc` 基准（仅比较扫描路径，非真机 CPU）：完整扫描约 226ms，跳过已知 PID 约 61ms；真机数值仍需安装后通过 `resource.log` / WebUI 复测。
 
 看门狗的常驻内存主体是 mksh 解释器本身（本地约 2 MB 下限）。在不引入原生二进制的前提下，已经通过“亮屏只留一个进程、事件监听按需启动”降低了总内存；若需要进一步压到 1 MB 以下，需要改成原生实现。
@@ -78,6 +79,14 @@ init
 按 PID 清理还会校验调用方传入的 UID；若扫描后 PID 被复用，`clean-pid` 返回 `uid-mismatch` 并中止。手工清理和自动清理使用同一套保护判断。允许添加系统保护名作为规则，但清理时仍会跳过它们。
 
 测试进程例外只绕开 **UID 0 保护**；名称保护、`/` 路径保护和受保护应用判断仍然优先。测试进程登记文件只能由 root 修改；PID 或启动时间不匹配、登记过期/被删除、或名称保护命中的进程都会回到普通 UID 0 保护。手动 `clean-pid` 不享受这个例外。
+
+v1.3.5 的**完全模式**是另一条独立边界，且只能由用户手动触发：
+
+- 不受上述 UID 0、路径、系统关键进程和受保护应用判断限制；进程列表来自 `pcctl processes full`，包含 `/` 路径、原生、root 和受保护应用。没有命令行的内核线程不会被读取/列出；
+- 忽略内置保护名单和普通/深度的 `keep.tsv` 不清理名单；`watchdog.sh` 与自动清理不调用完全模式；
+- UI 必须先通过两次确认才能打开进程列表，用户逐个勾选，执行前再确认一次，并持续显示免责声明；
+- `pcctl full-clean` 只接受 `pid:start:uid` 三元组并交给独立后台助手；助手等待 UI 收到回执、脱离管理器 cgroup，然后重新校验启动时间与 UID 再结束进程。它不再做常规保护判断；
+- 由于是用户明确要求的高风险手动能力，可能选中管理器、系统底座或模块自身相关进程，导致当前 WebUI、自动清理或设备可用性受损。文档与 UI 都明确由使用者承担风险。
 
 ## 数据格式
 
@@ -97,7 +106,7 @@ CONFIG_VERSION=3
 - `CUSTOM_MS`：自定义亮屏轮询间隔，100–1000 毫秒且为 100 的倍数（默认 500）。仅 `MODE=custom` 时生效，缺失时按 500 处理。
 - `CLEAN_PRESET`：`rules`（按进程规则 + 应用规则）、`normal`（只处理用户安装应用）或 `deep`（用户应用 + 未被保护的系统应用）。默认 `rules`，升级不会自动改变现有清理行为。
 - `CLEAN_TARGET`：`child`（仅子进程）或 `both`（主进程 + 子进程）；仅普通/深度清理使用，按规则模式由每条规则决定。默认 `child`。
-- `CONFIG_VERSION=3`：v1.3.4 格式；不再包含 v1.0.0 的全局主/子进程开关。缺失新键时按默认值读取。
+- `CONFIG_VERSION=3`：v1.3.4 起的格式；不再包含 v1.0.0 的全局主/子进程开关。缺失新键时按默认值读取。
 - 升级时会自动把 v1.0.0 的旧全局排除写入已选应用的独立范围。
 
 ### `rules.tsv`
@@ -121,6 +130,18 @@ com.example.app	1	0	0
 
 `enabled=0` 表示规则暂停但保留范围；旧的三列文件按 `enabled=1` 读取，修改时升级为四列。
 
+
+### `keep.tsv`
+
+普通/深度清理的按进程不清理名单，每行一个完整进程名（UTF-8，禁止控制字符、制表符、换行和以 `#` 开头）。不做通配符或前缀匹配：
+
+```text
+com.tencent.mm:push
+com.example.main
+```
+
+精确匹配只在 `CLEAN_PRESET=normal|deep` 且扫描整表时生效；按规则与完全模式不应用。`keep-add`/`keep-remove`/`keep-clear` 会写入扫描 dirty 标记。
+
 ### 状态与日志
 
 - `state/state.conf`：当日计数、总计、阶段、最后轮询/清理时间、启动时间。
@@ -141,11 +162,12 @@ com.example.app	1	0	0
   "schema": 1,
   "id": "process_sentinel",
   "name": "进程哨兵",
-  "version": "1.3.4",
+  "version": "1.3.5",
   "exportedAt": "2026-12-21T20:00:00+0800",
-  "config": { "enabled": true, "mode": "custom", "custom_ms": 500, "clean_preset": "rules", "clean_target": "child" },
+  "config": { "enabled": true, "mode": "custom", "custom_ms": 500, "clean_preset": "normal", "clean_target": "child" },
   "rules": [{ "id": "r001", "enabled": true, "mode": "exact", "name": "com.miui.analytics", "main": true, "child": true }],
-  "apps": [{ "package": "com.example.app", "main": true, "child": false, "enabled": false }]
+  "apps": [{ "package": "com.example.app", "main": true, "child": false, "enabled": false }],
+  "keep": ["com.tencent.mm:push"]
 }
 ```
 
@@ -156,7 +178,7 @@ WebUI 的所有操作都经过模块内的 `bin/pcctl`；也可以从 root shell
 | 命令 | 作用 |
 | --- | --- |
 | `pcctl status` | 输出 `key=value` 状态（WebUI 每 1 秒读取） |
-| `pcctl processes [all\|apps]` | 扫描当前进程，输出 `pid, uid, isMain, name, protected`；`apps` 是应用页的轻量包名过滤 |
+| `pcctl processes [all\|apps\|full]` | 扫描当前进程，输出 `pid, uid, isMain, name, protected`；`apps` 是应用页的轻量包名过滤；`full` 追加启动时间，供完全模式手动选择 |
 | `pcctl apps` | 输出 `installed` 和 `selected` 行，供 WebUI 合并 |
 | `pcctl rules` | 输出六列规则 TSV |
 | `pcctl rule-add <exact\|fuzzy> <name> [main] [child]` | 添加规则，`main/child` 默认 1，至少一个为 1 |
@@ -164,6 +186,9 @@ WebUI 的所有操作都经过模块内的 `bin/pcctl`；也可以从 root shell
 | `pcctl rule-scope <id> <main> <child>` | 运行中修改单条进程规则的主/子范围 |
 | `pcctl rules-reset` | 备份并恢复默认规则 |
 | `pcctl rules-clear` | 备份并清空全部进程规则 |
+| `pcctl rule-bulk <enable\|disable\|main\|child\|both> <id>...` | 批量修改进程规则开关或主/子范围 |
+| `pcctl app-rule-bulk <enable\|disable\|main\|child\|both> <pkg>...` | 批量修改应用规则开关或主/子范围 |
+| `pcctl keep` / `keep-add <name>` / `keep-remove <name>` / `keep-clear` | 查看与维护普通/深度清理的按进程不清理名单 |
 | `pcctl app-set <pkg> <0\|1> [main] [child] [enabled]` | 添加/移除应用规则并设置范围；修改现有规则时省略 `enabled` 会保留原开关状态 |
 | `pcctl app-enable <pkg> <0\|1>` | 暂停/启用已有应用规则，保留主/子范围 |
 | `pcctl test-proc add <base> [main] [child]` | 创建测试主进程/子进程（`base` 与 `base:child`），默认两者都建；15 分钟有效 |
@@ -177,7 +202,8 @@ WebUI 的所有操作都经过模块内的 `bin/pcctl`；也可以从 root shell
 | `pcctl clean-apps` | 按已启用的应用规则和各自范围清理一次；暂停的规则跳过 |
 | `pcctl clean-app <pkg> <main> <child>` | 立即清理指定应用 |
 | `pcctl clean-pid <pid> [uid]` | 立即清理指定 PID，可选校验 UID |
-| `pcctl backup` | 生成 JSON 备份 |
+| `pcctl full-clean <pid:start:uid>...` | **仅手动完全模式**：把用户明确选中的目标交给独立助手重新校验后结束；不经过常规保护名单 |
+| `pcctl backup` | 生成完整 JSON 配置（含 `keep`） |
 | `pcctl export-logs` | 导出详细/简洁/已清除进程日志并附看门狗诊断 |
 | `pcctl doctor` | 输出自检信息（系统、root 管理器、inotifyd、背光节点等） |
 | `pcctl logs detail\|simple\|cleaned\|watchdog [n]` | 读取日志尾部 |
@@ -206,7 +232,8 @@ process_sentinel/
 │   ├── pcctl
 │   ├── watchdog.sh
 │   ├── screen_event.sh
-│   └── test_proc_spawn.sh
+│   ├── test_proc_spawn.sh
+│   └── full_kill.sh
 ├── defaults/
 │   ├── config.conf
 │   ├── rules.tsv
@@ -239,6 +266,7 @@ process_sentinel/
 - 看门狗启动后若仍处于管理器 WebUI 的 `/apps/...` cgroup，`pc_escape_app_cgroup` 会把守护进程移到 cgroup 根，避免管理器退出时被一并清理；锁文件记录 PID + `/proc` 启动时间，校验失败时清理脏锁。
 - v1.3.3 新增 `logs/resource.log` 与 WebUI“功耗与内存”卡片：CPU 占用（按累计 ticks 差分）和 RSS 实时曲线，界面每秒刷新，历史记录随看门狗运行采样。
 - v1.3.4 新增应用页“清理策略”卡片：普通清理、深度清理、按规则三选一，以及仅子进程 / 主+子进程；状态和备份同步 `CLEAN_PRESET` / `CLEAN_TARGET`。
+- v1.3.5 将页面分为五个底栏分类（清理中心 / 应用进程 / 规则名单 / 工具测试 / 监控日志），清理策略卡改称“保守模式”；加入长按多选条、按进程不清理名单、配置导入面板，以及带二次确认和免责声明的完全模式手动选择器。
 - v1.1.x 起的“添加规则”区域使用更大的 58px 输入框、明确标签与提示、匹配方式分段控件、主/子进程两项独立开关和通栏主按钮；v1.2.0 又给应用规则行加上 Miuix 风格开关，并让进程规则的范围标签可点击修改；v1.3.0 的测试进程卡片复用输入框、范围胶囊和主/次按钮；v1.3.2 将应用规则开关移到规则页、测试进程移到独立底栏“测试”页，并新增模式滑条和顶栏外观按钮；v1.3.3 在应用页增加资源卡片，使用低对比深色配色。
 
 ## 本地测试
@@ -248,9 +276,9 @@ process_sentinel/
 bash tests/test_backend.sh
 ```
 
-当前结果：**179 passed, 0 failed**。覆盖默认行为、任意规则名与逐条主/子范围、应用独立范围与开关、旧三列应用兼容、运行中修改进程规则范围、PID/UID、受保护对象、总开关、测试进程创建/命名/清理/停止/TTL、UID 0 测试进程登记例外与同名校验、普通/深度清理范围与目标、系统应用和保护名单、自定义 0.1–1.0 秒轮询及实际 0.2 秒节奏、PID 复用/旧格式脏锁清理、看门狗资源采样与 `resources` 命令、增量 PID 扫描与 dirty 重建、备份 JSON、日志导出、规则清空、旧配置迁移、跨日、日志轮转、亮屏单进程/息屏事件监听生命周期、热重载进程组清理、应用页进程过滤、PTY fd 继承安全和脉冲预算截断。
+当前结果：**214 passed, 0 failed**。覆盖默认行为、任意规则名与逐条主/子范围、应用独立范围与开关、旧三列应用兼容、运行中修改进程规则范围、批量规则开关/范围、PID/UID、受保护对象、总开关、测试进程创建/命名/清理/停止/TTL、UID 0 测试进程登记例外与同名校验、普通/深度清理范围与目标、按进程不清理名单及作用域、系统应用和保护名单、自定义 0.1–1.0 秒轮询及实际 0.2 秒节奏、PID 复用/旧格式脏锁清理、看门狗资源采样与 `resources` 命令、增量 PID 扫描、loadavg 跳扫门控与 dirty 重建、配置备份（含 `keep`）、日志导出、规则清空、旧配置迁移、跨日、日志轮转、亮屏单进程/息屏事件监听生命周期、热重载进程组清理、应用页进程过滤、PTY fd 继承安全、脉冲预算截断，以及完全模式进程列表与手动结束。
 
-脚本测试使用隔离的临时目录、伪 `/proc`、伪 `getprop/pm/inotifyd`，通过 `SENTINEL_SH` 等环境变量覆盖测试参数；生产默认值为亮屏 10 秒（深度省电）/ 5 秒（均衡高效）/ 0.1–1.0 秒（自定义，默认 0.5 秒）、息屏 1800 秒、脉冲预算 5 秒；自动清理全量扫描周期默认 60 秒，包缓存刷新周期默认 600 秒。
+脚本测试使用隔离的临时目录、伪 `/proc`、伪 `getprop/pm/inotifyd`，通过 `SENTINEL_SH` 等环境变量覆盖测试参数；生产默认值为亮屏 10 秒（深度省电）/ 5 秒（均衡高效）/ 0.1–1.0 秒（自定义，默认 0.5 秒）、息屏 1800 秒、脉冲预算 5 秒；自动清理全量扫描周期默认 300 秒，包缓存刷新周期默认 600 秒。
 
 WebUI 本地预览：
 

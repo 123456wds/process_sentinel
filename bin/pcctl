@@ -22,6 +22,7 @@ cmd_status() {
 	pc_load_state
 	pc_load_rule_lists
 	pc_load_app_lists
+	pc_load_keep_list
 	_now_line=$(date '+%s %Y-%m-%d')
 	_now=${_now_line%% *}
 	_today=${_now_line#* }
@@ -109,6 +110,7 @@ rules_total=$RL_TOTAL
 rules_active=$RL_ACTIVE
 apps_selected=$AL_SELECTED
 apps_enabled=$AL_ENABLED
+keep_total=$KN_TOTAL
 last_poll=$S_LAST_POLL
 last_clean=$S_LAST_CLEAN
 last_source=$S_LAST_SOURCE
@@ -125,12 +127,21 @@ now=$_now"
 cmd_processes() {
 	_filter=${1:-all}
 	case "$_filter" in
-		all|apps) ;;
+		all|apps|full) ;;
 		*) fail "invalid-process-filter" ;;
 	esac
 	for _path in "$PC_PROC_ROOT"/[0-9]*; do
 		[ -d "$_path" ] || continue
 		_pid=${_path##*/}
+		if [ "$_filter" = "full" ]; then
+			# Manual full mode sees every readable process, including protected
+			# and root processes. The caller supplies PID + start time when it
+			# later asks for a kill, so a recycled PID cannot be targeted.
+			pc_proc_info "$_pid" || continue
+			pc_proc_start_time "$_pid" || continue
+			pc_emit "$PI_PID	$PI_UID	$PI_IS_MAIN	$PI_NAME	$PI_PROTECTED	$PST_START"
+			continue
+		fi
 		if [ "$_filter" = "apps" ]; then
 			# The app list only cares about app-style process names. Skip native
 			# names/kernel paths before reading status/UID, which keeps the
@@ -439,6 +450,174 @@ cmd_app_enable() {
 	pc_emit 'ok=1'
 }
 
+cmd_keep_add() {
+	[ "$#" -ge 1 ] || fail "argument-count"
+	_name=$1
+	[ -n "$_name" ] || fail "invalid-name"
+	pc_valid_rule_name "$_name" || fail "invalid-name"
+	case "$_name" in \#*) fail "invalid-name" ;; esac
+	pc_lock_acquire || fail "busy"
+	if [ -r "$PC_KEEP" ]; then
+		while IFS= read -r _kn || [ -n "$_kn" ]; do
+			if [ "$_kn" = "$_name" ]; then
+				pc_lock_release
+				fail "duplicate"
+			fi
+		done < "$PC_KEEP"
+	fi
+	printf '%s\n' "$_name" >> "$PC_KEEP" || { pc_lock_release; fail "write-failed"; }
+	chmod 0600 "$PC_KEEP" 2>/dev/null
+	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "KEEP ADD name=$_name"
+	pc_mark_scan_dirty
+	pc_lock_release
+	printf 'ok=1\nname=%s\n' "$_name"
+}
+
+cmd_keep_remove() {
+	[ "$#" -ge 1 ] || fail "argument-count"
+	_name=$1
+	[ -n "$_name" ] || fail "invalid-name"
+	pc_lock_acquire || fail "busy"
+	_tmp="${PC_KEEP}.tmp.$$"
+	_found=0
+	: > "$_tmp" || { pc_lock_release; fail "write-failed"; }
+	if [ -r "$PC_KEEP" ]; then
+		while IFS= read -r _kn || [ -n "$_kn" ]; do
+			if [ "$_kn" = "$_name" ]; then
+				_found=1
+			else
+				printf '%s\n' "$_kn" >> "$_tmp"
+			fi
+		done < "$PC_KEEP"
+	fi
+	if [ "$_found" != "1" ]; then
+		rm -f "$_tmp"
+		pc_lock_release
+		fail "not-found"
+	fi
+	chmod 0600 "$_tmp" 2>/dev/null
+	mv -f "$_tmp" "$PC_KEEP"
+	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "KEEP REMOVE name=$_name"
+	pc_mark_scan_dirty
+	pc_lock_release
+	printf 'ok=1\nname=%s\n' "$_name"
+}
+
+cmd_keep_clear() {
+	pc_lock_acquire || fail "busy"
+	_tmp="${PC_KEEP}.tmp.$$"
+	: > "$_tmp" || { pc_lock_release; fail "write-failed"; }
+	chmod 0600 "$_tmp" 2>/dev/null
+	mv -f "$_tmp" "$PC_KEEP" 2>/dev/null || { rm -f "$_tmp"; pc_lock_release; fail "write-failed"; }
+	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "KEEP CLEAR"
+	pc_mark_scan_dirty
+	pc_lock_release
+	pc_emit 'ok=1'
+}
+
+cmd_keep() {
+	pc_load_keep_list
+	for _kn in "${KP_NAMES[@]}"; do
+		[ -n "$_kn" ] && pc_emit "$_kn"
+	done
+}
+
+cmd_rule_bulk() {
+	[ "$#" -ge 2 ] || fail "argument-count"
+	_action=$1
+	shift
+	case "$_action" in enable|disable|main|child|both) ;; *) fail "invalid-action" ;; esac
+	pc_lock_acquire || fail "busy"
+	_tmp="${PC_RULES}.tmp.$$"
+	_updated=0
+	: > "$_tmp" || { pc_lock_release; fail "write-failed"; }
+	if [ -r "$PC_RULES" ]; then
+		while IFS='	' read -r _rid _ren _rmode _rname _rmain _rchild || [ -n "$_rid" ]; do
+			[ -n "$_rid" ] || continue
+			case "$_rid" in
+				\#*)
+					pc_emit "$_rid	$_ren	$_rmode	$_rname	$_rmain	$_rchild" >> "$_tmp"
+					continue
+					;;
+			esac
+			_hit=0
+			for _sel in "$@"; do
+				if [ "$_rid" = "$_sel" ]; then _hit=1; break; fi
+			done
+			if [ "$_hit" = "1" ]; then
+				_updated=$(( _updated + 1 ))
+				case "$_action" in
+					enable) _ren=1 ;;
+					disable) _ren=0 ;;
+					main) _rmain=1; _rchild=0 ;;
+					child) _rmain=0; _rchild=1 ;;
+					both) _rmain=1; _rchild=1 ;;
+				esac
+			fi
+			pc_emit "$_rid	$_ren	$_rmode	$_rname	$_rmain	$_rchild" >> "$_tmp"
+		done < "$PC_RULES"
+	fi
+	if [ "$_updated" -le 0 ]; then
+		rm -f "$_tmp"
+		pc_lock_release
+		fail "not-found"
+	fi
+	chmod 0600 "$_tmp" 2>/dev/null
+	mv -f "$_tmp" "$PC_RULES" || { rm -f "$_tmp"; pc_lock_release; fail "write-failed"; }
+	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "RULE BULK action=$_action updated=$_updated"
+	pc_mark_scan_dirty
+	pc_lock_release
+	printf 'ok=1\nupdated=%s\n' "$_updated"
+}
+
+cmd_app_rule_bulk() {
+	[ "$#" -ge 2 ] || fail "argument-count"
+	_action=$1
+	shift
+	case "$_action" in enable|disable|main|child|both) ;; *) fail "invalid-action" ;; esac
+	pc_lock_acquire || fail "busy"
+	_tmp="${PC_APPS}.tmp.$$"
+	_updated=0
+	: > "$_tmp" || { pc_lock_release; fail "write-failed"; }
+	if [ -r "$PC_APPS" ]; then
+		while IFS='	' read -r _apkg _amain _achild _aen || [ -n "$_apkg" ]; do
+			[ -n "$_apkg" ] || continue
+			case "$_apkg" in
+				\#*)
+					pc_emit "$_apkg	$_amain	$_achild	${_aen:-1}" >> "$_tmp"
+					continue
+					;;
+			esac
+			_hit=0
+			for _sel in "$@"; do
+				if [ "$_apkg" = "$_sel" ]; then _hit=1; break; fi
+			done
+			if [ "$_hit" = "1" ]; then
+				_updated=$(( _updated + 1 ))
+				case "$_action" in
+					enable) _aen=1 ;;
+					disable) _aen=0 ;;
+					main) _amain=1; _achild=0 ;;
+					child) _amain=0; _achild=1 ;;
+					both) _amain=1; _achild=1 ;;
+				esac
+			fi
+			pc_emit "$_apkg	$_amain	$_achild	${_aen:-1}" >> "$_tmp"
+		done < "$PC_APPS"
+	fi
+	if [ "$_updated" -le 0 ]; then
+		rm -f "$_tmp"
+		pc_lock_release
+		fail "not-found"
+	fi
+	chmod 0600 "$_tmp" 2>/dev/null
+	mv -f "$_tmp" "$PC_APPS" || { rm -f "$_tmp"; pc_lock_release; fail "write-failed"; }
+	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "APP RULE BULK action=$_action updated=$_updated"
+	pc_mark_scan_dirty
+	pc_lock_release
+	printf 'ok=1\nupdated=%s\n' "$_updated"
+}
+
 write_reload_info() {
 	_ri_old=$1
 	_ri_new=$2
@@ -739,6 +918,46 @@ cmd_clean_pid() {
 	printf 'ok=1\nkilled=1\nfreed_kb=%s\n' "$PL_FREED_KB"
 }
 
+cmd_full_clean() {
+	# Manual-only extreme mode. The caller explicitly selected every target;
+	# this command never runs from the watchdog. A detached helper performs
+	# PID + start-time + UID checks right before each kill, which also lets a
+	# selection include the manager UI or the current shell without aborting
+	# the operation in the middle.
+	[ "$#" -ge 1 ] || fail "argument-count"
+	_fc_list="$PC_DATA_DIR/state/full-kill.$$.tsv"
+	: > "$_fc_list" || fail "write-failed"
+	_n=0
+	for _tok in "$@"; do
+		case "$_tok" in *:*:*) ;; *) continue ;; esac
+		_fc_pid=${_tok%%:*}
+		_fc_rest=${_tok#*:}
+		_fc_start=${_fc_rest%%:*}
+		_fc_uid=${_fc_rest#*:}
+		pc_is_uint "$_fc_pid" || continue
+		pc_is_uint "$_fc_start" || continue
+		pc_is_uint "$_fc_uid" || continue
+		printf '%s\t%s\t%s\n' "$_fc_pid" "$_fc_start" "$_fc_uid" >> "$_fc_list"
+		_n=$(( _n + 1 ))
+	done
+	if [ "$_n" -le 0 ]; then
+		rm -f "$_fc_list"
+		fail "invalid-target"
+	fi
+	chmod 0600 "$_fc_list" 2>/dev/null
+	pc_resolve_shell || { rm -f "$_fc_list"; fail "shell-unavailable"; }
+	_fc_helper="$MODDIR/bin/full_kill.sh"
+	[ -x "$_fc_helper" ] || { rm -f "$_fc_list"; fail "helper-missing"; }
+	_fc_setsid=""
+	command -v setsid >/dev/null 2>&1 && _fc_setsid=setsid
+	if [ -n "$_fc_setsid" ]; then
+		setsid "$PC_SHELL" "$_fc_helper" "$_fc_list" >/dev/null 2>&1 < /dev/null &
+	else
+		"$PC_SHELL" "$_fc_helper" "$_fc_list" >/dev/null 2>&1 < /dev/null &
+	fi
+	printf 'ok=1\nscheduled=%s\n' "$_n"
+}
+
 cmd_backup() {
 	pc_lock_acquire || fail "busy"
 	pc_write_backup manual || { pc_lock_release; fail "backup-failed"; }
@@ -896,10 +1115,16 @@ case "$_cmd" in
 	rule-toggle) cmd_rule_update toggle "$@" ;;
 	rule-delete) cmd_rule_update delete "$@" ;;
 	rule-scope) cmd_rule_scope "$@" ;;
+	rule-bulk) cmd_rule_bulk "$@" ;;
 	rules-reset) cmd_rules_reset ;;
 	rules-clear) cmd_rules_clear ;;
 	app-set) cmd_app_set "$@" ;;
 	app-enable) cmd_app_enable "$@" ;;
+	app-rule-bulk) cmd_app_rule_bulk "$@" ;;
+	keep) cmd_keep ;;
+	keep-add) cmd_keep_add "$@" ;;
+	keep-remove) cmd_keep_remove "$@" ;;
+	keep-clear) cmd_keep_clear ;;
 	set) cmd_set "$@" ;;
 	test-proc) cmd_test_proc "$@" ;;
 	start) cmd_start ;;
@@ -920,6 +1145,7 @@ case "$_cmd" in
 		cmd_clean_pass manual-app app "$_pkg" "$_main" "$_child"
 		;;
 	clean-pid) cmd_clean_pid "$@" ;;
+	full-clean) cmd_full_clean "$@" ;;
 	backup) cmd_backup ;;
 	export-logs) cmd_export_logs ;;
 	doctor) cmd_doctor ;;

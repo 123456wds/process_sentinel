@@ -26,11 +26,11 @@ chmod 0600 "$DATA/config.conf" "$DATA/rules.tsv" "$DATA/apps.tsv" 2>/dev/null
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 for f in \
 	customize.sh service.sh action.sh uninstall.sh \
-	bin/lib.sh bin/pcctl bin/watchdog.sh bin/screen_event.sh; do
+	bin/lib.sh bin/pcctl bin/watchdog.sh bin/screen_event.sh bin/full_kill.sh; do
 	[ -f "$MODPATH/$f" ] && chmod 0755 "$MODPATH/$f"
 done
 
-ui_print "- 进程哨兵 v1.3.4 已安装"
+ui_print "- 进程哨兵 v1.3.5 已安装"
 ui_print "- 守护进程会在下一次开机后自动启动"
 ui_print "- 在 root 管理器的模块页打开 WebUI 进行配置"
 ui_print "- 息屏后每 30 分钟只唤醒一次，单次最多 5 秒"

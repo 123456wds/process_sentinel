@@ -130,7 +130,7 @@ spawn_sleeper() {
 echo "== 1. defaults and protected configuration =="
 	new_env
 	S=$(PCTL status)
-	has "version is 1.3.4" "$S" "version=1.3.4"
+	has "version is 1.3.5" "$S" "version=1.3.5"
 	has "default saver poll = 10s" "$S" "poll_interval=10"
 has "screen-off timer = 1800s" "$S" "off_interval=1800"
 has "screen-off pulse budget = 5s" "$S" "pulse_seconds=5"
@@ -321,6 +321,9 @@ mksh -c '
 	pc_clean_pass auto all "" 1 1 0
 	: > "$PC_SCAN_DIRTY"
 	pc_clean_pass auto all "" 1 1 0
+	printf "0.00 0.00 0.00 1/1 4242\n" > "$SENTINEL_PROC/loadavg"
+	pc_clean_pass auto all "" 1 1 0
+	pc_clean_pass auto all "" 1 1 0
 ' test "$ROOT"
 CACHELOG="$SENTINEL_DATA/logs/detail.log"
 if [ "$(grep -cE 'PASS mode=all preset=rules scanned=2 .*full=1 cache=1' "$CACHELOG")" = "2" ]; then
@@ -333,12 +336,115 @@ if grep -qE 'PASS mode=all preset=rules scanned=0 .*full=0 cache=1' "$CACHELOG";
 else
 	bad "scan cache did not skip known PIDs"
 fi
+if grep -qE 'PASS mode=all .*full=0 cache=1 skipped=1' "$CACHELOG"; then
+	ok "unchanged /proc/loadavg skips the automatic scan entirely"
+else
+	bad "unchanged /proc/loadavg did not skip the automatic scan"
+fi
+
+echo "== 3f. per-process keep list =="
+new_env
+OUT=$(PCTL keep-add 'com.test.app:push' 2>&1); has "keep add accepts an exact process name" "$OUT" "ok=1"
+OUT=$(PCTL keep-add 'com.test.app' 2>&1); has "keep add accepts another exact process name" "$OUT" "ok=1"
+OUT=$(PCTL keep-add 'com.test.app:push' 2>&1); RC=$?; has "duplicate keep entry rejected" "$OUT" "error=duplicate"
+OUT=$(PCTL keep-add '#not-a-name' 2>&1); RC=$?; has "keep entry cannot look like a comment" "$OUT" "error=invalid-name"
+S=$(PCTL status); has "status reports keep total" "$S" "keep_total=2"
+if [ "$(PCTL keep | wc -l)" = "2" ]; then ok "keep list command returns entries"; else bad "keep list command count"; fi
+spawn_sleeper; KA=$LAST_PID; mkfake "$KA" "com.test.app" 10123
+spawn_sleeper; KB=$LAST_PID; mkfake "$KB" "com.test.app:push" 10123
+spawn_sleeper; KC=$LAST_PID; mkfake "$KC" "com.test.app:other" 10123
+spawn_sleeper; KD=$LAST_PID; mkfake "$KD" "com.test.other:push" 10124
+PCTL set clean-preset normal >/dev/null
+PCTL set clean-target child >/dev/null
+OUT=$(PCTL clean-now 2>&1); has "normal child cleanup skips kept child processes" "$OUT" "killed=2"
+if kill -0 "$KA" 2>/dev/null && kill -0 "$KB" 2>/dev/null && ! kill -0 "$KC" 2>/dev/null && ! kill -0 "$KD" 2>/dev/null; then
+	ok "keep is matched by full process name, not by application base"
+else
+	bad "keep list did not precisely protect one child process"
+fi
+spawn_sleeper; KE=$LAST_PID; mkfake "$KE" "com.test.sys" 10125
+spawn_sleeper; KF=$LAST_PID; mkfake "$KF" "com.test.sys:worker" 10125
+PCTL set clean-preset deep >/dev/null
+PCTL set clean-target both >/dev/null
+OUT=$(PCTL clean-now 2>&1); has "deep both cleanup still honors keep list" "$OUT" "killed=2"
+if kill -0 "$KA" 2>/dev/null && kill -0 "$KB" 2>/dev/null && ! kill -0 "$KE" 2>/dev/null && ! kill -0 "$KF" 2>/dev/null; then
+	ok "kept main/child survive deep cleanup while system apps are cleaned"
+else
+	bad "deep cleanup bypassed keep list or skipped system targets"
+fi
+PCTL rule-add exact 'com.test.app:push' 0 1 >/dev/null
+PCTL set clean-preset rules >/dev/null
+OUT=$(PCTL clean-now 2>&1); has "rules mode ignores the normal/deep keep list" "$OUT" "killed=1"
+if kill -0 "$KB" 2>/dev/null; then bad "rules mode honored keep (unexpected)"; else ok "rules mode killed a kept process"; fi
+OUT=$(PCTL keep-remove 'com.test.app:push' 2>&1); has "keep remove works" "$OUT" "ok=1"
+OUT=$(PCTL keep-remove 'com.test.app:push' 2>&1); has "keep remove missing entry reports not-found" "$OUT" "error=not-found"
+OUT=$(PCTL keep-clear 2>&1); has "keep clear works" "$OUT" "ok=1"
+S=$(PCTL status); has "keep total becomes zero after clear" "$S" "keep_total=0"
+
+echo "== 3g. bulk process/app rule operations =="
+new_env
+PCTL rules-reset >/dev/null
+R1=$(PCTL rules | awk -F '\t' '$2=="1"{print $1; exit}')
+R2=$(PCTL rules | awk -F '\t' '$2=="1" && $1!="'$R1'"{print $1; exit}')
+OUT=$(PCTL rule-bulk disable "$R1" "$R2" 2>&1); has "bulk disable reports updated count" "$OUT" "updated=2"
+S=$(PCTL status); has "bulk disable lowers active rule count" "$S" "rules_active=3"
+OUT=$(PCTL rule-bulk child "$R1" 2>&1); has "bulk scope update succeeds" "$OUT" "ok=1"
+if PCTL rules | awk -F '\t' -v id="$R1" '$1==id && $2==0 && $5==0 && $6==1{ok=1} END{exit !ok}'; then
+	ok "bulk scope changes main/child flags and preserves enabled"
+else
+	bad "bulk scope did not persist expected flags"
+fi
+OUT=$(PCTL rule-bulk enable "$R1" 2>&1); has "bulk enable succeeds" "$OUT" "ok=1"
+OUT=$(PCTL rule-bulk nope "$R1" 2>&1); has "bulk invalid action rejected" "$OUT" "error=invalid-action"
+OUT=$(PCTL rule-bulk enable r-does-not-exist 2>&1); has "bulk unknown rule reports not-found" "$OUT" "error=not-found"
+PCTL app-set com.test.app 1 1 1 >/dev/null
+PCTL app-set com.test.other 1 1 1 >/dev/null
+OUT=$(PCTL app-rule-bulk disable com.test.app com.test.other 2>&1); has "bulk app rule disable reports updated count" "$OUT" "updated=2"
+S=$(PCTL status); has "bulk app disable updates enabled count" "$S" "apps_enabled=0"
+OUT=$(PCTL app-rule-bulk both com.test.app 2>&1); has "bulk app scope update succeeds" "$OUT" "ok=1"
+if PCTL apps | grep -q '^selected	com.test.app	1	1	0$'; then
+	ok "bulk app scope update persists and keeps disabled state"
+else
+	bad "bulk app scope update did not persist"
+fi
+
+echo "== 3h. manual full mode =="
+new_env
+spawn_sleeper; FA=$LAST_PID; mkfake "$FA" "com.full.target" 12345
+spawn_sleeper; FB=$LAST_PID; mkfake "$FB" "system_server" 0
+FULL=$(PCTL processes full)
+if printf '%s\n' "$FULL" | awk -F '\t' '$4=="com.full.target" && NF==6{ok=1} END{exit !ok}'; then
+	ok "full process list includes process names and start time"
+else
+	bad "full process list did not include expected six fields"
+fi
+if printf '%s\n' "$FULL" | awk -F '\t' '$4=="system_server" && $5==1 && NF==6{ok=1} END{exit !ok}'; then
+	ok "full process list keeps protected/root processes visible"
+else
+	bad "full process list hid protected process"
+fi
+FSTART=$(printf '%s\n' "$FULL" | awk -F '\t' '$4=="com.full.target"{print $6; exit}')
+FUID=$(printf '%s\n' "$FULL" | awk -F '\t' '$4=="com.full.target"{print $2; exit}')
+OUT=$(PCTL full-clean "$FA:$FSTART:$FUID" 2>&1); has "manual full cleanup schedules selected PID" "$OUT" "scheduled=1"
+if wait_for 4 sh -c '! kill -0 "$1" 2>/dev/null' sh "$FA"; then
+	ok "manual full cleanup kills the user-selected process"
+else
+	bad "manual full cleanup did not kill selected process"
+fi
+if kill -0 "$FB" 2>/dev/null; then
+	ok "manual full cleanup leaves unselected processes alone"
+else
+	bad "manual full cleanup killed an unselected process"
+fi
+OUT=$(PCTL full-clean 2>&1); RC=$?; has "full cleanup requires explicit targets" "$OUT" "error=argument-count"
+OUT=$(PCTL full-clean bad:token:x 2>&1); RC=$?; has "full cleanup rejects malformed targets" "$OUT" "error=invalid-target"
 
 echo "== 4. backup JSON, log export, rules clear, migration, rollover =="
 new_env
 PCTL app-set com.test.app 1 1 0 >/dev/null
 PCTL rule-add fuzzy analytics 1 1 >/dev/null
 PCTL rule-add exact 'weird "name" \ x' 0 1 >/dev/null
+PCTL keep-add 'com.test.app:push' >/dev/null
 OUT=$(PCTL backup 2>&1)
 BP=$(printf '%s\n' "$OUT" | sed -n 's/^path=//p')
 if python3 - "$BP" <<'PY'
@@ -354,6 +460,7 @@ assert data["config"]["clean_target"] == "child"
 assert "cleanMain" not in data["config"] and "cleanChild" not in data["config"]
 weird = [r for r in data["rules"] if r["name"] == 'weird "name" \\ x'][0]
 assert weird["main"] is False and weird["child"] is True
+assert data["keep"] == ["com.test.app:push"]
 PY
 then ok "backup JSON structure and content"; else bad "backup JSON structure and content"; fi
 OUT=$(PCTL export-logs 2>&1)

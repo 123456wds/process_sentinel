@@ -4,10 +4,10 @@
 
 	var PCTL = '/data/adb/modules/process_sentinel/bin/pcctl';
 	var PAGE_SIZE = 40;
-	var MOCK_KEY = 'process_sentinel_mock_v8';
+	var MOCK_KEY = 'process_sentinel_mock_v9';
 	var LABEL_CACHE_KEY = 'process_sentinel_labels_v1';
 	var THEME_KEY = 'process_sentinel_theme';
-	var MODULE_VERSION = '1.3.4';
+	var MODULE_VERSION = '1.3.5';
 	var POLL_SAVER = 10;
 	var POLL_BALANCED = 5;
 	var STATUS_REFRESH_MS = 1000;
@@ -213,7 +213,12 @@
 		'shell-unavailable': '找不到可用的系统 shell',
 		'fifo-failed': '创建测试进程通信文件失败',
 		'write-failed': '写入模块数据失败，请检查数据目录权限',
-		'invalid-action': '不支持的测试进程操作',
+		'invalid-action': '不支持的操作',
+		'invalid-config': '配置文件不是有效的进程哨兵导出文件，或字段不完整',
+		'invalid-target': '没有有效的目标进程',
+		'helper-missing': '完全模式执行助手缺失，请重新安装模块',
+		'invalid-enabled': '启用参数不正确',
+		'invalid-key': '不支持的配置项',
 		'command-failed': '操作失败，请确认模块已正确安装并授予 root 权限',
 		'unknown-command': '未知操作'
 	};
@@ -283,7 +288,7 @@
 		}
 
 		function proc(pid, uid, name, protectedFlag) {
-			return { pid: pid, uid: uid, name: name, isMain: name.indexOf(':') < 0, protected: !!protectedFlag };
+			return { pid: pid, uid: uid, name: name, isMain: name.indexOf(':') < 0, protected: !!protectedFlag, start: 7000 + pid };
 		}
 
 		function seed() {
@@ -310,7 +315,7 @@
 			var prior = now - 420;
 			var priorStamp = stamp(prior);
 			return {
-				v: 8,
+				v: 9,
 				enabled: true,
 				mode: 'saver',
 				cleanPreset: 'rules',
@@ -331,6 +336,7 @@
 				lastClean: now - 65,
 				lastSource: 'auto',
 				processes: processes,
+				keep: [],
 				apps: {
 					'com.ss.android.ugc.aweme': { main: false, child: true, enabled: true },
 					'com.taobao.taobao': { main: true, child: true, enabled: false }
@@ -362,7 +368,7 @@
 				var raw = window.localStorage.getItem(MOCK_KEY);
 				if (raw) {
 					var parsed = JSON.parse(raw);
-					if (parsed && parsed.v === 7) return parsed;
+					if (parsed && parsed.v === 9) return parsed;
 				}
 			} catch (e) { /* file:// storage may be blocked by host */ }
 			var fresh = seed();
@@ -530,7 +536,7 @@
 				'today=' + data.today, 'today_kills=' + data.todayKills, 'today_freed_kb=' + data.todayFreed,
 				'today_passes=' + data.todayPasses, 'total_kills=' + data.totalKills,
 				'rules_total=' + data.rules.length, 'rules_active=' + activeRules().length,
-				'apps_selected=' + appTotal, 'apps_enabled=' + appEnabled,
+				'apps_selected=' + appTotal, 'apps_enabled=' + appEnabled, 'keep_total=' + (data.keep || []).length,
 				'last_poll=' + data.lastPoll, 'last_clean=' + data.lastClean, 'last_source=' + (data.lastSource || ''),
 				'daemon_rss_kb=' + mockRssKb(now), 'daemon_cpu_ticks=' + mockCpuTicks(now),
 				'last_reload_at=' + (data.lastReload ? data.lastReload.at : 0),
@@ -564,11 +570,29 @@
 			if (c === 'yield') return ok('');
 			if (c === 'processes') {
 				var appsOnly = a[0] === 'apps';
+				var full = a[0] === 'full';
 				return ok(data.processes.filter(function (p) {
 					if (!appsOnly) return true;
 					if (!p.name || p.name.charAt(0) === '/') return false;
 					return p.name.split(':')[0].indexOf('.') >= 0;
-				}).map(function (p) { return [p.pid, p.uid, p.isMain ? 1 : 0, p.name, p.protected ? 1 : 0].join('\t'); }));
+				}).map(function (p) {
+					var row = [p.pid, p.uid, p.isMain ? 1 : 0, p.name, p.protected ? 1 : 0];
+					if (full) row.push(p.start || 0);
+					return row.join('\t');
+				}));
+			}
+			if (c === 'full-clean') {
+				var removed = 0;
+				a.forEach(function (token) {
+					var q = String(token || '').split(':');
+					if (q.length !== 3) return;
+					var pid = q[0], start = q[1], uid = q[2];
+					var f = data.processes.findIndex(function (p) { return String(p.pid) === pid && String(p.start || 0) === start && String(p.uid) === uid; });
+					if (f >= 0) { data.processes.splice(f, 1); removed++; }
+				});
+				if (!removed) return err('invalid-target');
+				addDetail(ts, 'manual', 'FULL scheduled=' + removed + ' (manual only)'); save();
+				return ok(['ok=1', 'scheduled=' + removed]);
 			}
 			if (c === 'apps') {
 				var lines = data.installed.map(function (app) { return ['installed', app.pkg, app.type, isLocked(app.pkg) ? 1 : 0].join('\t'); });
@@ -579,6 +603,57 @@
 				return ok(lines);
 			}
 			if (c === 'rules') return ok(data.rules.map(function (r) { return [r.id, r.enabled ? 1 : 0, r.mode, r.name, r.main === false ? 0 : 1, r.child === false ? 0 : 1].join('\t'); }));
+			if (c === 'keep') return ok((data.keep || []).slice());
+			if (c === 'keep-add') {
+				var kname = a[0] || '';
+				if (!kname || /[\x00-\x1f\x7f]/.test(kname) || kname.charAt(0) === '#') return err('invalid-name');
+				data.keep = data.keep || [];
+				if (data.keep.indexOf(kname) >= 0) return err('duplicate');
+				data.keep.push(kname);
+				addDetail(ts, 'config', 'KEEP ADD name=' + kname); save();
+				return ok(['ok=1', 'name=' + kname]);
+			}
+			if (c === 'keep-remove') {
+				var kr = a[0] || '';
+				data.keep = data.keep || [];
+				var ki = data.keep.indexOf(kr);
+				if (ki < 0) return err('not-found');
+				data.keep.splice(ki, 1);
+				addDetail(ts, 'config', 'KEEP REMOVE name=' + kr); save();
+				return ok(['ok=1', 'name=' + kr]);
+			}
+			if (c === 'keep-clear') {
+				data.keep = [];
+				addDetail(ts, 'config', 'KEEP CLEAR'); save();
+				return ok('ok=1');
+			}
+			if (c === 'rule-bulk' || c === 'app-rule-bulk') {
+				var bulkAction = a[0] || '';
+				var bulkKeys = a.slice(1);
+				if (['enable', 'disable', 'main', 'child', 'both'].indexOf(bulkAction) < 0) return err('invalid-action');
+				var updated = 0;
+				if (c === 'rule-bulk') {
+					data.rules.forEach(function (r) {
+						if (bulkKeys.indexOf(r.id) < 0) return;
+						updated++;
+						if (bulkAction === 'enable') r.enabled = true;
+						else if (bulkAction === 'disable') r.enabled = false;
+						else { r.main = bulkAction === 'main' || bulkAction === 'both'; r.child = bulkAction === 'child' || bulkAction === 'both'; }
+					});
+				} else {
+					Object.keys(data.apps).forEach(function (pkg) {
+						if (bulkKeys.indexOf(pkg) < 0) return;
+						var f = data.apps[pkg];
+						updated++;
+						if (bulkAction === 'enable') f.enabled = true;
+						else if (bulkAction === 'disable') f.enabled = false;
+						else { f.main = bulkAction === 'main' || bulkAction === 'both'; f.child = bulkAction === 'child' || bulkAction === 'both'; }
+					});
+				}
+				if (!updated) return err('not-found');
+				addDetail(ts, 'config', 'RULE BULK action=' + bulkAction + ' updated=' + updated); save();
+				return ok(['ok=1', 'updated=' + updated]);
+			}
 			if (c === 'rule-add') {
 				var mode = a[0], name = a[1] || '', rMain = a[2] === '0' ? 0 : 1, rChild = a[3] === '0' ? 0 : 1;
 				if (mode !== 'exact' && mode !== 'fuzzy') return err('invalid-mode');
@@ -879,7 +954,7 @@
 	var S = {
 		native: false,
 		ready: false,
-		page: 'apps',
+		page: 'clean',
 		status: null,
 		statusAt: 0,
 		connected: false,
@@ -896,7 +971,14 @@
 		appsLoaded: false,
 		rules: [],
 		rulesLoaded: false,
+		keep: new Set(),
+		keepLoaded: false,
 		ruleMode: 'exact',
+		ruleSelectActive: false,
+		ruleSelectType: '',
+		ruleSelected: new Set(),
+		ruleSelectBusy: false,
+		ruleIgnoreClick: false,
 		appFilter: 'all',
 		appQuery: '',
 		appLimit: PAGE_SIZE,
@@ -916,6 +998,12 @@
 		resourceAt: 0,
 		resourceFetch: false,
 		pickQuery: '',
+		keepQuery: '',
+		importText: '',
+		fullProcesses: [],
+		fullQuery: '',
+		fullSelected: new Map(),
+		fullLoaded: false,
 		pendingApps: {},
 		pendingRule: {},
 		pendingMode: false,
@@ -923,7 +1011,7 @@
 		pendingCleanTarget: false,
 		customDragging: false,
 		customDeferred: null,
-		fetch: { status: false, apps: false, processes: false, rules: false, logs: false, labels: false },
+		fetch: { status: false, apps: false, processes: false, full: false, rules: false, keep: false, logs: false, labels: false },
 		toastTimer: null,
 		searchTimer: null,
 		dialogConfirm: null,
@@ -932,7 +1020,8 @@
 
 	try {
 		var savedPage = window.localStorage.getItem('process_sentinel_page');
-		if (savedPage === 'apps' || savedPage === 'rules' || savedPage === 'test' || savedPage === 'logs') S.page = savedPage;
+		if (savedPage === 'test') savedPage = 'tools';
+		if (savedPage === 'clean' || savedPage === 'apps' || savedPage === 'rules' || savedPage === 'tools' || savedPage === 'logs') S.page = savedPage;
 	} catch (e) { /* ignore storage restrictions */ }
 	try {
 		var cachedLabels = JSON.parse(window.localStorage.getItem(LABEL_CACHE_KEY) || '{}');
@@ -1462,6 +1551,97 @@
 		}).then(function () { S.fetch.rules = false; });
 	}
 
+	function applyKeepText(text) {
+		S.keep = new Set();
+		String(text || '').split(/\r?\n/).forEach(function (line) {
+			if (line) S.keep.add(line);
+		});
+		S.keepLoaded = true;
+		renderKeepList();
+	}
+
+	function loadKeep(quiet) {
+		if (S.fetch.keep) return Promise.resolve();
+		S.fetch.keep = true;
+		return api('keep').then(function (text) {
+			applyKeepText(text);
+		}).catch(function (e) {
+			if (!quiet) toastError(e);
+		}).then(function () { S.fetch.keep = false; });
+	}
+
+	function renderKeepList() {
+		var box = $('#keepList');
+		if (!box) return;
+		setText('keepSummary', S.keepLoaded
+			? (S.keep.size + ' 个进程 · 普通/深度清理会跳过')
+			: '正在读取名单…');
+		if (!S.keepLoaded) {
+			box.innerHTML = skeletonRows(2);
+			return;
+		}
+		if (!S.keep.size) {
+			box.innerHTML = emptyHtml('shield', '名单为空', '普通/深度清理会处理符合条件的应用进程；把不想清理的完整进程名加到这里。');
+			return;
+		}
+		var names = Array.from(S.keep).sort(collator.compare);
+		var html = '';
+		names.forEach(function (name) {
+			html += '<div class="keep-row">' +
+				'<span class="keep-name">' + esc(name) + '</span>' +
+				'<button type="button" class="icon-btn tiny danger" data-keep-remove="' + esc(name) + '" aria-label="移除不清理进程 ' + esc(name) + '">' + ic('trash') + '</button>' +
+				'</div>';
+		});
+		box.innerHTML = html;
+	}
+
+	function keepAdd(name, quiet) {
+		name = String(name || '');
+		if (!name) return Promise.resolve(false);
+		if (S.keep.has(name)) {
+			if (!quiet) toast('这个进程已经在不清理名单里', 'error');
+			return Promise.resolve(false);
+		}
+		S.keep.add(name);
+		S.keepLoaded = true;
+		renderKeepList();
+		return api('keep-add', name).then(function () {
+			if (!quiet) toast('已加入不清理名单：' + name, 'good');
+			return true;
+		}).catch(function (e) {
+			S.keep.delete(name);
+			renderKeepList();
+			toastError(e);
+			return false;
+		});
+	}
+
+	function keepRemove(name, quiet) {
+		name = String(name || '');
+		if (!S.keep.has(name)) return Promise.resolve(false);
+		S.keep.delete(name);
+		renderKeepList();
+		return api('keep-remove', name).then(function () {
+			if (!quiet) toast('已从不清理名单移除：' + name, 'good');
+			return true;
+		}).catch(function (e) {
+			S.keep.add(name);
+			renderKeepList();
+			toastError(e);
+			return false;
+		});
+	}
+
+	function askKeepRemove(name) {
+		confirmDialog({
+			title: '移出不清理名单？',
+			text: '移除后，“' + name + '”会在普通/深度清理中重新成为可清理目标。',
+			confirmLabel: '移出',
+			danger: true,
+			onConfirm: function () { return keepRemove(name); }
+		});
+	}
+
 	/* ------------------------------------------------------------------ */
 	/* App list rendering                                                  */
 	/* ------------------------------------------------------------------ */
@@ -1628,6 +1808,7 @@
 					'</button>' +
 					'<span class="app-right">' +
 					(app.runningCount ? '<span class="run-count"><i></i>' + app.runningCount + '</span>' : '') +
+					(!app.selected && !lockedReal ? '<button type="button" class="quick-rule-btn" data-action="quick-rule" data-pkg="' + esc(app.pkg) + '" aria-label="快速添加 ' + esc(app.label) + ' 的应用规则">' + ic('plus') + '<span>规则</span></button>' : '') +
 					'<button type="button" class="icon-btn" data-action="open-app" aria-label="查看 ' + esc(app.label) + ' 详情">' + ic('chevron') + '</button>' +
 					'</span></div>';
 			});
@@ -1669,7 +1850,8 @@
 			var eff = effectiveMode(pkg);
 			var meta = appLabel(pkg);
 			var pending = !!S.pendingApps[pkg];
-			html += '<div class="rule-app" data-pkg="' + esc(pkg) + '">' +
+			var selected = S.ruleSelectActive && S.ruleSelectType === 'app' && S.ruleSelected.has(pkg);
+			html += '<div class="rule-app' + (selected ? ' selected' : '') + '" data-pkg="' + esc(pkg) + '">' +
 				appIconHtml({ pkg: pkg, label: meta }, 'small') +
 				'<button type="button" class="rule-app-main" data-rule-app-open="' + esc(pkg) + '" aria-label="查看 ' + esc(meta) + ' 的应用规则">' +
 				'<span class="rule-app-name">' + esc(meta) + '</span>' +
@@ -1724,7 +1906,8 @@
 		var html = '';
 		S.rules.forEach(function (r) {
 			var pending = !!S.pendingRule[r.id];
-			html += '<div class="rule-row' + (r.enabled ? '' : ' disabled') + '" data-id="' + esc(r.id) + '">' +
+			var selected = S.ruleSelectActive && S.ruleSelectType === 'process' && S.ruleSelected.has(r.id);
+			html += '<div class="rule-row' + (r.enabled ? '' : ' disabled') + (selected ? ' selected' : '') + '" data-id="' + esc(r.id) + '">' +
 				'<div class="rule-main">' +
 				'<div class="rule-name">' + esc(r.name) + '</div>' +
 				'<div class="rule-meta">' +
@@ -1740,6 +1923,140 @@
 				'</div>';
 		});
 		box.innerHTML = html;
+	}
+
+	function updateRuleSelectionUI() {
+		var bar = $('#ruleSelectionBar');
+		var active = S.ruleSelectActive && S.ruleSelected.size > 0;
+		if (bar) bar.hidden = !active;
+		var count = S.ruleSelected.size;
+		var typeText = S.ruleSelectType === 'app' ? '应用规则' : '进程规则';
+		setText('ruleSelectionCount', '已选 ' + count + ' 条');
+		setText('ruleSelectionType', active ? typeText : '');
+		document.body.classList.toggle('rule-selecting', !!active);
+		document.body.classList.toggle('rule-select-process', !!active && S.ruleSelectType === 'process');
+		document.body.classList.toggle('rule-select-app', !!active && S.ruleSelectType === 'app');
+		$$('#ruleSelectionBar [data-rule-bulk]').forEach(function (btn) {
+			btn.disabled = !!S.ruleSelectBusy;
+		});
+		var cancel = $('#btnRuleSelectionCancel');
+		if (cancel) cancel.disabled = !!S.ruleSelectBusy;
+	}
+
+	function startRuleSelection(type, key) {
+		if (S.ruleSelectBusy) return;
+		S.ruleSelectActive = true;
+		S.ruleSelectType = type;
+		S.ruleSelected = new Set([key]);
+		updateRuleSelectionUI();
+		renderRules();
+		renderRuleApps();
+		if (navigator.vibrate) { try { navigator.vibrate(15); } catch (e) {} }
+	}
+
+	function toggleRuleSelection(type, key) {
+		if (!S.ruleSelectActive || S.ruleSelectType !== type || S.ruleSelectBusy) return;
+		if (S.ruleSelected.has(key)) S.ruleSelected.delete(key); else S.ruleSelected.add(key);
+		if (!S.ruleSelected.size) {
+			clearRuleSelection();
+			return;
+		}
+		updateRuleSelectionUI();
+		renderRules();
+		renderRuleApps();
+	}
+
+	function clearRuleSelection() {
+		S.ruleSelectActive = false;
+		S.ruleSelectType = '';
+		S.ruleSelected = new Set();
+		S.ruleSelectBusy = false;
+		updateRuleSelectionUI();
+		renderRules();
+		renderRuleApps();
+	}
+
+	function applyRuleSelection(action) {
+		if (!S.ruleSelectActive || !S.ruleSelected.size || S.ruleSelectBusy) return;
+		if (['enable', 'disable', 'main', 'child', 'both'].indexOf(action) < 0) return;
+		var type = S.ruleSelectType;
+		var cmd = type === 'app' ? 'app-rule-bulk' : 'rule-bulk';
+		var args = [cmd, action].concat(Array.from(S.ruleSelected));
+		S.ruleSelectBusy = true;
+		updateRuleSelectionUI();
+		api.apply(null, args).then(function (text) {
+			var r = parseKV(text);
+			S.ruleSelectBusy = false;
+			clearRuleSelection();
+			toast('已批量更新 ' + toInt(r.updated, 0) + ' 条' + (type === 'app' ? '应用规则' : '进程规则'), 'good');
+			return refreshStatus(true).then(function () {
+				return Promise.all([
+					loadRules(true),
+					type === 'app' ? loadAppsAndProcesses(true) : Promise.resolve(),
+					loadKeep(true)
+				]);
+			});
+		}).catch(function (e) {
+			S.ruleSelectBusy = false;
+			updateRuleSelectionUI();
+			toastError(e);
+		});
+	}
+
+	function bindRuleLongPress(box, type, selector, keyAttr) {
+		if (!box) return;
+		var timer = null;
+		var row = null;
+		var startX = 0;
+		var startY = 0;
+		function clearTimer() {
+			if (timer) clearTimeout(timer);
+			timer = null;
+		}
+		box.addEventListener('pointerdown', function (e) {
+			if (S.ruleSelectActive || S.ruleSelectBusy) return;
+			if (e.button !== undefined && e.button !== 0) return;
+			var target = e.target;
+			if (!target || !target.closest) return;
+			if (target.closest('.switch, input, [data-rule-scope], [data-rule-delete]')) return;
+			if (target.closest('button') && !target.closest('.rule-app-main')) return;
+			var candidate = target.closest(selector);
+			if (!candidate) return;
+			var key = candidate.getAttribute(keyAttr);
+			if (!key) return;
+			clearTimer();
+			row = candidate;
+			startX = e.clientX || 0;
+			startY = e.clientY || 0;
+			timer = setTimeout(function () {
+				timer = null;
+				if (!row) return;
+				S.ruleIgnoreClick = true;
+				startRuleSelection(type, key);
+			}, 520);
+		});
+		box.addEventListener('pointermove', function (e) {
+			if (!timer) return;
+			if (Math.abs((e.clientX || 0) - startX) + Math.abs((e.clientY || 0) - startY) > 12) clearTimer();
+		});
+		box.addEventListener('pointerup', function () {
+			if (timer) {
+				clearTimer();
+				return;
+			}
+			if (S.ruleSelectActive && S.ruleIgnoreClick) {
+				setTimeout(function () { S.ruleIgnoreClick = false; }, 60);
+			}
+			row = null;
+		});
+		box.addEventListener('pointercancel', function () {
+			clearTimer();
+			row = null;
+			if (S.ruleSelectActive) setTimeout(function () { S.ruleIgnoreClick = false; }, 60);
+		});
+		box.addEventListener('contextmenu', function (e) {
+			if (e.target && e.target.closest && e.target.closest(selector)) e.preventDefault();
+		});
 	}
 
 	function validateRuleInput(name, mode) {
@@ -2303,7 +2620,7 @@
 			: '规则不存在';
 		var html = sheetHead('rules', '规则清理范围', desc, '');
 		if (!rule) {
-			html += '<p class="sheet-note">规则可能已被删除或重新载入，请返回规则页重试。</p>' +
+			html += '<p class="sheet-note">规则可能已被删除或重新载入，请返回“规则名单”页重试。</p>' +
 				'<div class="sheet-actions"><button type="button" class="btn primary" data-action="close-sheet">完成</button></div>';
 			return html;
 		}
@@ -2354,8 +2671,11 @@
 			html += '<button type="button" class="btn ghost full" data-action="app-rule-remove" data-pkg="' + esc(pkg) + '"' + (pending ? ' disabled' : '') + '>' + ic('trash') + '<span>移除应用规则</span></button>';
 		} else {
 			html += '<p class="sheet-note">' +
-				(locked ? '系统保护应用不能添加应用规则。' : '尚未添加应用规则。应用规则的开关和添加入口在规则页。') +
+				(locked ? '系统保护应用不能添加应用规则。' : '尚未添加应用规则。可以在这里直接添加，或到“规则名单”统一管理。') +
 				'</p>';
+			if (!locked) {
+				html += '<button type="button" class="btn primary full" data-action="app-rule-add" data-pkg="' + esc(pkg) + '">' + ic('plus') + '<span>添加应用规则</span></button>';
+			}
 		}
 		html += '</div>';
 		html += '<div class="sheet-section">' +
@@ -2371,13 +2691,25 @@
 			html += '<div class="process-list">';
 			running.forEach(function (p) {
 				var isProtected = locked || p.protectedFlag;
+				var procRule = S.rules.some(function (r) { return r.name === p.name; });
+				var procKept = S.keep.has(p.name);
+				var procActions = '';
+				if (isProtected) {
+					procActions = '<span class="tag lock">' + ic('lock') + '保护</span>';
+				} else {
+					procActions = '<span class="process-actions">' +
+						(procRule
+							? '<span class="tag">已有规则</span>'
+							: '<button type="button" class="text-btn process-act" data-action="sheet-add-proc-rule" data-name="' + esc(p.name) + '">规则</button>') +
+						'<button type="button" class="text-btn process-act' + (procKept ? ' keep-on' : '') + '" data-action="sheet-keep-toggle" data-name="' + esc(p.name) + '">' + (procKept ? '已保留' : '不清理') + '</button>' +
+						'<button type="button" class="text-btn" data-action="sheet-kill-pid" data-pid="' + esc(p.pid) + '" data-uid="' + esc(p.uid) + '">结束</button>' +
+						'</span>';
+				}
 				html += '<div class="process-row">' +
 					'<span class="process-dot' + (isProtected ? ' locked' : (p.isMain ? '' : ' child')) + '"></span>' +
 					'<div class="process-main"><div class="process-name">' + esc(p.name) + '</div>' +
 					'<div class="process-meta">PID ' + esc(p.pid) + ' · UID ' + esc(p.uid) + ' · ' + (p.isMain ? '主进程' : '子进程') + '</div></div>' +
-					(isProtected
-						? '<span class="tag lock">' + ic('lock') + '保护</span>'
-						: '<button type="button" class="text-btn" data-action="sheet-kill-pid" data-pid="' + esc(p.pid) + '" data-uid="' + esc(p.uid) + '">结束</button>') +
+					procActions +
 					'</div>';
 			});
 			html += '</div>';
@@ -2414,7 +2746,7 @@
 			desc: mode + '模式 · 亮屏每 ' + interval + ' 秒轮询 · 当前阶段：' + (PHASE_LABEL[st.phase] || st.phase || '未知')
 		} : {
 			tone: 'warn', title: '自动清理已暂停',
-			desc: '在应用页打开“自动清理”总开关后，看门狗才会轮询。'
+			desc: '在“清理中心”打开“自动清理”总开关后，看门狗才会轮询。'
 		});
 		var preset = cleanPresetOf(st);
 		if (preset === 'rules') {
@@ -2423,14 +2755,14 @@
 				desc: '启用 ' + active + ' 条 / 共 ' + total + ' 条进程规则'
 			} : {
 				tone: 'warn', title: '没有启用的进程规则',
-				desc: '已启用的应用规则仍会清理；也可以在规则页添加或启用进程规则。'
+				desc: '已启用的应用规则仍会清理；也可以在“规则名单”添加或启用进程规则。'
 			});
 			checks.push(appEnabled > 0 ? {
 				tone: 'ok', title: '应用规则已启用',
 				desc: '启用 ' + appEnabled + ' 条 / 共 ' + appTotal + ' 条应用规则'
 			} : {
 				tone: 'warn', title: '没有启用的应用规则',
-				desc: '在规则页添加应用规则，并按需要实时调整主进程 / 子进程范围。'
+				desc: '在“应用进程”或“规则名单”添加应用规则，并按需要实时调整主进程 / 子进程范围。'
 			});
 		} else {
 			checks.push({
@@ -2541,8 +2873,158 @@
 		return html;
 	}
 
+	function importFailure(code) {
+		var e = new Error(code);
+		e.code = code;
+		return e;
+	}
+
+	function importFlag(value, fallback) {
+		if (value === undefined || value === null) return fallback;
+		return value === true || value === 1 || value === '1';
+	}
+
+	function parseImportConfig(text) {
+		var data;
+		try { data = JSON.parse(String(text || '')); } catch (e) { throw importFailure('invalid-config'); }
+		if (!data || data.schema !== 1 || data.id !== 'process_sentinel' || !data.config || typeof data.config !== 'object') {
+			throw importFailure('invalid-config');
+		}
+		var cfg = data.config;
+		if (['saver', 'balanced', 'custom'].indexOf(cfg.mode) < 0) throw importFailure('invalid-config');
+		var customMs = toInt(cfg.custom_ms, 500);
+		if (customMs < 100 || customMs > 1000 || customMs % 100 !== 0) throw importFailure('invalid-config');
+		if (['normal', 'deep', 'rules'].indexOf(cfg.clean_preset) < 0) throw importFailure('invalid-config');
+		if (['child', 'both'].indexOf(cfg.clean_target) < 0) throw importFailure('invalid-config');
+		var rulesIn = data.rules === undefined ? [] : data.rules;
+		var appsIn = data.apps === undefined ? [] : data.apps;
+		var keepIn = data.keep === undefined ? [] : data.keep;
+		if (!Array.isArray(rulesIn) || !Array.isArray(appsIn) || !Array.isArray(keepIn)) throw importFailure('invalid-config');
+		var ruleNames = {};
+		var rules = rulesIn.map(function (r) {
+			if (!r || (r.mode !== 'exact' && r.mode !== 'fuzzy') || typeof r.name !== 'string' || !r.name || /[\x00-\x1f\x7f]/.test(r.name)) {
+				throw importFailure('invalid-config');
+			}
+			var main = importFlag(r.main, true), child = importFlag(r.child, true);
+			if (!main && !child) throw importFailure('invalid-config');
+			if (ruleNames[r.name]) throw importFailure('invalid-config');
+			ruleNames[r.name] = true;
+			return { name: r.name, mode: r.mode, main: main, child: child, enabled: importFlag(r.enabled, true) };
+		});
+		var packages = {};
+		var apps = appsIn.map(function (a) {
+			if (!a || typeof a.package !== 'string' || !/^[A-Za-z][A-Za-z0-9_.]*\.[A-Za-z0-9_.]+$/.test(a.package) || a.package.indexOf('..') >= 0) {
+				throw importFailure('invalid-config');
+			}
+			if (packages[a.package]) throw importFailure('invalid-config');
+			packages[a.package] = true;
+			var main = importFlag(a.main, true), child = importFlag(a.child, true);
+			if (!main && !child) throw importFailure('invalid-config');
+			return { package: a.package, main: main, child: child, enabled: importFlag(a.enabled, true) };
+		});
+		var keepSeen = {};
+		var keep = [];
+		keepIn.forEach(function (name) {
+			if (typeof name !== 'string' || !name || /[\x00-\x1f\x7f]/.test(name) || name.charAt(0) === '#') {
+				throw importFailure('invalid-config');
+			}
+			if (keepSeen[name]) throw importFailure('invalid-config');
+			keepSeen[name] = true;
+			keep.push(name);
+		});
+		return {
+			config: {
+				enabled: importFlag(cfg.enabled, true), mode: cfg.mode, custom_ms: customMs,
+				clean_preset: cfg.clean_preset, clean_target: cfg.clean_target
+			},
+			rules: rules, apps: apps, keep: keep
+		};
+	}
+
+	function runSequential(tasks) {
+		var i = 0;
+		function next() {
+			if (i >= tasks.length) return Promise.resolve();
+			var task = tasks[i++];
+			return Promise.resolve().then(task).then(next);
+		}
+		return next();
+	}
+
+	function runConfigImport(text) {
+		var imp = parseImportConfig(text);
+		var wasEnabled = !!(S.status && S.status.enabled === '1');
+		var backupPath = '';
+		var tasks = [];
+		tasks.push(function () {
+			return api('backup').then(function (t) { backupPath = parseKV(t).path || ''; });
+		});
+		if (wasEnabled) {
+			tasks.push(function () { return api('set', 'enabled', '0'); });
+		}
+		tasks.push(function () { return api('rules-clear'); });
+		Array.from(S.selected.keys()).forEach(function (pkg) {
+			tasks.push(function () { return api('app-set', pkg, '0'); });
+		});
+		tasks.push(function () { return api('keep-clear'); });
+		if (imp.config.mode === 'custom') {
+			tasks.push(function () { return api('set', 'custom-ms', String(imp.config.custom_ms)); });
+		} else {
+			tasks.push(function () { return api('set', 'mode', imp.config.mode); });
+		}
+		tasks.push(function () { return api('set', 'clean-preset', imp.config.clean_preset); });
+		tasks.push(function () { return api('set', 'clean-target', imp.config.clean_target); });
+		imp.rules.forEach(function (r) {
+			tasks.push(function () {
+				return api('rule-add', r.mode, r.name, r.main ? '1' : '0', r.child ? '1' : '0').then(function (t) {
+					if (!r.enabled) return api('rule-toggle', parseKV(t).id, '0');
+				});
+			});
+		});
+		imp.apps.forEach(function (a) {
+			tasks.push(function () {
+				return api('app-set', a.package, '1', a.main ? '1' : '0', a.child ? '1' : '0', a.enabled ? '1' : '0');
+			});
+		});
+		imp.keep.forEach(function (name) {
+			tasks.push(function () { return api('keep-add', name); });
+		});
+		tasks.push(function () { return api('set', 'enabled', imp.config.enabled ? '1' : '0'); });
+		return runSequential(tasks).then(function () {
+			// Force the next scan to re-evaluate everything after the package
+			// cache invalidations performed by the config sets above.
+			return Promise.all([
+				refreshStatus(true), loadRules(true), loadAppsAndProcesses(true), loadKeep(true)
+			]);
+		}).then(function () {
+			return { backupPath: backupPath, rules: imp.rules.length, apps: imp.apps.length, keep: imp.keep.length };
+		}).catch(function (e) {
+			if (wasEnabled) {
+				return api('set', 'enabled', '1').catch(function () {}).then(function () { throw e; });
+			}
+			throw e;
+		});
+	}
+
+	function buildImportSheet() {
+		var html = sheetHead('upload', '导入配置', '导入导出的 JSON 备份；会替换当前规则、应用规则、不清理名单和清理方式', '');
+		html += '<div class="callout warn" style="margin-top:12px">' + ic('alert') +
+			'<p><b>导入前</b>会自动备份当前配置，并暂停自动清理；全部写入完成后按备份中的总开关状态恢复。导入失败时会尽量恢复原来的总开关状态。</p></div>';
+		html += '<label class="import-file-box"><span>从文件选择 JSON</span><input id="importFile" type="file" accept=".json,application/json"></label>';
+		html += '<textarea id="importText" class="import-text" placeholder="也可以直接粘贴导出的 JSON 内容" spellcheck="false">' + esc(S.importText || '') + '</textarea>';
+		html += '<p class="full-selection-note" id="importSource">尚未选择文件或粘贴内容</p>';
+		html += '<div class="sheet-actions"><button type="button" class="btn secondary" data-action="close-sheet">取消</button>' +
+			'<button type="button" class="btn primary" id="btnImportStart">' + ic('upload') + '<span>导入并替换</span></button></div>';
+		return html;
+	}
+
+	function openImportSheet() {
+		S.importText = '';
+		showSheet('importConfig');
+	}
+
 	function buildBackupSheet(r) {
-		var html = sheetHead('download', '备份已导出', '包含总开关、模式、逐条规则范围、已选应用和各自范围', '');
+		var html = sheetHead('download', '配置已导出', '包含总开关、模式、清理方式、逐条规则范围、应用规则与不清理名单', '');
 		html += '<div class="sheet-section"><h3 class="sheet-section-title">文件位置</h3>';
 		if (r.sdcard) {
 			html += '<div class="path-box">' + esc(r.sdcard) + '</div>';
@@ -2705,6 +3187,197 @@
 		box.innerHTML = html;
 	}
 
+	function requestFullMode() {
+		confirmDialog({
+			title: '完全模式 · 第一次确认',
+			text: '完全模式只允许手动执行，不会加入自动清理。它可以结束任意进程，包括系统、原生、root、桌面、管理器和模块相关进程，可能导致设备立即重启、数据丢失、系统功能异常或无法操作。',
+			confirmLabel: '我已了解，继续',
+			danger: true,
+			onConfirm: function () {
+				confirmDialog({
+					title: '完全模式 · 第二次确认',
+					text: '下一步只加载进程列表，不会自动清理；你需要自己勾选目标并再次确认。免责声明：任何进程（含系统保护、原生、root 进程）都可能被结束，风险与后果由使用者自行承担。',
+					confirmLabel: '进入完全模式',
+					danger: true,
+					onConfirm: openFullPicker
+				});
+			}
+		});
+	}
+
+	function loadFullProcesses() {
+		if (S.fetch.full) return Promise.resolve();
+		S.fetch.full = true;
+		return api('processes', 'full').then(function (text) {
+			var list = [];
+			String(text || '').split(/\r?\n/).forEach(function (line) {
+				if (!line) return;
+				var p = line.split('\t');
+				if (p.length < 6) return;
+				list.push({
+					pid: p[0], uid: p[1], isMain: p[2] === '1', name: p[3],
+					protectedFlag: p[4] === '1', start: p[5]
+				});
+			});
+			list.sort(function (a, b) {
+				var c = collator.compare(a.name, b.name);
+				return c || (parseInt(a.pid, 10) - parseInt(b.pid, 10));
+			});
+			S.fullProcesses = list;
+			S.fullLoaded = true;
+		}).then(function () { S.fetch.full = false; }, function (e) {
+			S.fetch.full = false;
+			throw e;
+		});
+	}
+
+	function openFullPicker() {
+		var btn = $('#btnFullMode');
+		var oldHtml = btn ? btn.innerHTML : '';
+		var wasDisabled = btn ? btn.disabled : false;
+		if (btn) { btn.dataset.busy = '1'; btn.disabled = true; btn.innerHTML = '<span class="spinner"></span><span>读取进程…</span>'; }
+		return loadFullProcesses().then(function () {
+			S.fullSelected = new Map();
+			S.fullQuery = '';
+			showSheet('fullPicker');
+		}).catch(toastError).then(function () {
+			if (btn && btn.isConnected) {
+				btn.innerHTML = oldHtml;
+				btn.disabled = wasDisabled;
+				delete btn.dataset.busy;
+			}
+		});
+	}
+
+	function fullSelectedCount() { return S.fullSelected.size; }
+
+	function updateFullCleanButton() {
+		var btn = $('#btnFullClean');
+		var count = fullSelectedCount();
+		if (btn) {
+			btn.disabled = count === 0;
+			btn.innerHTML = ic('alert') + '<span>清理所选（' + count + '）</span>';
+		}
+		var summary = $('#fullSelectedSummary');
+		if (summary) summary.textContent = '已选择 ' + count + ' 个进程；提交后会再次确认';
+	}
+
+	function filterFullProcesses() {
+		var q = S.fullQuery.trim().toLowerCase();
+		return S.fullProcesses.filter(function (p) {
+			return !q || p.name.toLowerCase().indexOf(q) >= 0 || p.pid.indexOf(q) >= 0 || p.uid.indexOf(q) >= 0;
+		});
+	}
+
+	function fillFullProcessList() {
+		var box = $('#fullProcList');
+		if (!box) return;
+		var rows = filterFullProcesses();
+		var limit = 200;
+		var html = '';
+		rows.slice(0, limit).forEach(function (p) {
+			var checked = S.fullSelected.has(p.pid) ? ' checked' : '';
+			var tags = '';
+			if (p.protectedFlag) tags += '<span class="tag warn">受保护</span>';
+			if (p.uid === '0') tags += '<span class="tag error">root</span>';
+			if (p.name.charAt(0) === '/') tags += '<span class="tag">路径</span>';
+			html += '<label class="full-proc-row">' +
+				'<input type="checkbox" data-full-pid="' + esc(p.pid) + '"' + checked + '>' +
+				'<span class="full-proc-main"><span class="full-proc-name">' + esc(p.name) + '</span>' +
+				'<span class="full-proc-meta">PID ' + esc(p.pid) + ' · UID ' + esc(p.uid) + ' · 启动 ' + esc(p.start) + '</span></span>' +
+				tags + '</label>';
+		});
+		if (!rows.length) {
+			box.innerHTML = emptyHtml('search', '没有匹配的进程', '换一个名称、PID 或 UID 搜索。');
+		} else {
+			box.innerHTML = html + (rows.length > limit ? '<p class="full-selection-note">匹配 ' + rows.length + ' 个，仅显示前 ' + limit + ' 个；请用搜索缩小范围。</p>' : '');
+		}
+		var note = $('#fullProcNote');
+		if (note) note.textContent = '共 ' + S.fullProcesses.length + ' 个可读进程' + (rows.length !== S.fullProcesses.length ? (' · 匹配 ' + rows.length + ' 个') : '') + '。';
+		updateFullCleanButton();
+	}
+
+	function buildFullPickerSheet() {
+		var html = sheetHead('alert', '完全模式（手动）', '只处理你亲手勾选的进程；不会自动运行', 'danger');
+		html += '<div class="callout error full-disclaimer">' + ic('alert') +
+			'<p><b>免责声明：</b>可结束任意进程，包括系统、原生、root、桌面、管理器以及模块自身相关进程。可能导致设备立即重启、数据丢失、系统功能异常或无法操作。风险与后果由使用者承担。</p></div>';
+		html += '<label class="search-box pick-search" style="margin-top:8px">' + ic('search') +
+			'<input id="fullSearch" type="search" inputmode="search" autocomplete="off" placeholder="搜索进程名 / PID / UID" value="' + esc(S.fullQuery) + '">' +
+			'</label><p class="full-selection-note" id="fullProcNote"></p><div id="fullProcList" class="full-proc-list"></div>' +
+			'<p class="full-selection-note" id="fullSelectedSummary">已选择 0 个进程；提交后会再次确认</p>';
+		html += '<div class="sheet-actions"><button type="button" class="btn secondary" data-action="close-sheet">取消</button>' +
+			'<button type="button" class="btn danger-fill" id="btnFullClean" data-action="full-clean-selected" disabled>' + ic('alert') + '<span>清理所选（0）</span></button></div>';
+		return html;
+	}
+
+	function runFullClean() {
+		var items = Array.from(S.fullSelected.values());
+		if (!items.length) return Promise.resolve();
+		var args = ['full-clean'];
+		items.forEach(function (p) { args.push(p.pid + ':' + p.start + ':' + p.uid); });
+		return withBusy($('#btnFullClean'), function () {
+			return api.apply(null, args).then(function (text) {
+				var r = parseKV(text);
+				toast('已提交 ' + (r.scheduled || items.length) + ' 个目标；独立助手会再次校验 PID 启动时间与 UID', 'good', 4200);
+				closeSheet();
+			});
+		});
+	}
+
+	function askFullClean() {
+		if (!S.fullSelected.size) return;
+		confirmDialog({
+			title: '执行完全模式清理？',
+			text: '即将结束你选中的 ' + S.fullSelected.size + ' 个进程。此操作包含系统/原生/root 进程时可能导致设备重启或无法操作；没有撤销，风险由使用者承担。',
+			confirmLabel: '确认执行',
+			danger: true,
+			onConfirm: runFullClean
+		});
+	}
+
+	function buildKeepPickerSheet() {
+		var html = sheetHead('shield', '选择不清理进程', '点一个当前运行的进程名加入名单；名单只对普通/深度清理生效', '');
+		html += '<label class="search-box pick-search" style="margin-top:8px">' + ic('search') +
+			'<input id="pickKeepSearch" type="search" inputmode="search" autocomplete="off" placeholder="搜索进程名" value="' + esc(S.keepQuery) + '">' +
+			'</label><div id="pickKeepList" class="pick-list"></div>';
+		html += '<div class="sheet-actions"><button type="button" class="btn secondary" data-action="close-sheet">' + ic('check') + '<span>完成</span></button></div>';
+		return html;
+	}
+
+	function fillKeepPicker() {
+		var box = $('#pickKeepList');
+		if (!box) return;
+		var qtext = S.keepQuery.trim().toLowerCase();
+		var counts = {};
+		S.processes.forEach(function (p) {
+			if (p.protectedFlag || S.keep.has(p.name)) return;
+			counts[p.name] = (counts[p.name] || 0) + 1;
+		});
+		var names = Object.keys(counts).filter(function (n) {
+			return !qtext || n.toLowerCase().indexOf(qtext) >= 0;
+		}).sort(collator.compare);
+		if (!names.length) {
+			box.innerHTML = emptyHtml('search', '没有可添加的进程', '当前运行的应用进程都已在名单中，或没有匹配搜索的名称。');
+			return;
+		}
+		var html = '';
+		names.forEach(function (name) {
+			html += '<button type="button" class="pick-item" data-pick-keep="' + esc(name) + '">' +
+				'<span class="pick-name">' + esc(name) + '</span><span class="pick-meta">' + counts[name] + ' 个进程</span></button>';
+		});
+		box.innerHTML = html;
+	}
+
+	function openKeepPicker(btn) {
+		return withBusy(btn, function () {
+			var ready = S.appsLoaded ? refreshProcesses(true, false) : loadAppsAndProcesses(true);
+			return ready.then(function () {
+				S.keepQuery = '';
+				showSheet('keepPicker');
+			});
+		});
+	}
+
 	function buildAppPickerSheet() {
 		var html = sheetHead('apps', '添加应用规则', '选择应用后会创建一条新的应用规则', '');
 		html += '<label class="search-box pick-search">' + ic('search') +
@@ -2752,6 +3425,9 @@
 			case 'reloadError': html = buildReloadErrorSheet(); break;
 			case 'pickProcess': html = buildPickSheet(); break;
 			case 'appPicker': html = buildAppPickerSheet(); break;
+			case 'keepPicker': html = buildKeepPickerSheet(); break;
+			case 'fullPicker': html = buildFullPickerSheet(); break;
+			case 'importConfig': html = buildImportSheet(); break;
 			default: html = '';
 		}
 		body.innerHTML = html;
@@ -2772,6 +3448,86 @@
 				input.addEventListener('input', function () {
 					S.pickQuery = input.value || '';
 					fillPickList();
+				});
+			}
+		}
+		if (S.sheet.type === 'keepPicker') {
+			fillKeepPicker();
+			var keepPickInput = $('#pickKeepSearch');
+			if (keepPickInput) {
+				keepPickInput.addEventListener('input', function () {
+					S.keepQuery = keepPickInput.value || '';
+					fillKeepPicker();
+				});
+			}
+		}
+		if (S.sheet.type === 'fullPicker') {
+			fillFullProcessList();
+			var fullSearch = $('#fullSearch');
+			if (fullSearch) {
+				fullSearch.addEventListener('input', function () {
+					S.fullQuery = fullSearch.value || '';
+					fillFullProcessList();
+				});
+			}
+			var fullList = $('#fullProcList');
+			if (fullList) {
+				fullList.addEventListener('change', function (e) {
+					var cb = e.target.closest && e.target.closest('[data-full-pid]');
+					if (!cb) return;
+					var pid = cb.getAttribute('data-full-pid');
+					var proc = null;
+					for (var i = 0; i < S.fullProcesses.length; i++) {
+						if (S.fullProcesses[i].pid === pid) { proc = S.fullProcesses[i]; break; }
+					}
+					if (!proc) return;
+					if (cb.checked) S.fullSelected.set(pid, proc); else S.fullSelected.delete(pid);
+					updateFullCleanButton();
+				});
+			}
+		}
+		if (S.sheet.type === 'importConfig') {
+			var importFile = $('#importFile');
+			var importText = $('#importText');
+			var importSource = $('#importSource');
+			if (importFile) {
+				importFile.addEventListener('change', function () {
+					var file = importFile.files && importFile.files[0];
+					if (!file) return;
+					var reader = new FileReader();
+					reader.onload = function () {
+						S.importText = String(reader.result || '');
+						if (importText) importText.value = S.importText;
+						if (importSource) importSource.textContent = '已读取文件：' + file.name;
+					};
+					reader.onerror = function () {
+						if (importSource) importSource.textContent = '读取文件失败，可以改用粘贴 JSON';
+					};
+					reader.readAsText(file);
+				});
+			}
+			if (importText) {
+				importText.addEventListener('input', function () {
+					S.importText = importText.value || '';
+					if (importSource) importSource.textContent = S.importText ? '已输入 JSON（尚未验证）' : '尚未选择文件或粘贴内容';
+				});
+			}
+			var importStart = $('#btnImportStart');
+			if (importStart) {
+				importStart.addEventListener('click', function () {
+					var text = S.importText || '';
+					if (!text.trim()) {
+						if (importSource) importSource.textContent = '请先选择 JSON 文件或粘贴内容';
+						return;
+					}
+					withBusy(importStart, function () {
+						return loadAppsAndProcesses(true).then(function () {
+							return runConfigImport(text);
+						}).then(function (r) {
+							closeSheet();
+							toast('配置已导入：' + r.rules + ' 条进程规则、' + r.apps + ' 条应用规则、' + r.keep + ' 个不清理进程', 'good', 4200);
+						});
+					});
 				});
 			}
 		}
@@ -2860,7 +3616,7 @@
 	// this is synchronous and does not trigger any root command or large
 	// re-render. Data loading is kicked off separately, after the paint.
 	function paintPage(page, initial) {
-		if (page !== 'apps' && page !== 'rules' && page !== 'test' && page !== 'logs') return;
+		if (page !== 'clean' && page !== 'apps' && page !== 'rules' && page !== 'tools' && page !== 'logs') return;
 		S.page = page;
 		$$('.page').forEach(function (el) {
 			el.hidden = el.getAttribute('data-page') !== page;
@@ -2887,19 +3643,26 @@
 			}
 		} else if (page === 'rules') {
 			if (!S.rulesLoaded) loadRules(true);
+			if (!S.appsLoaded) {
+				renderRuleApps();
+				loadAppsAndProcesses(true);
+			}
 			ensureLabelsForVisible(80);
-		} else if (page === 'test') {
+			if (!S.keepLoaded) loadKeep(true);
+		} else if (page === 'tools') {
 			refreshStatus(true);
 		} else if (page === 'logs') {
 			// renderLogs skips rebuilding when the visible data is unchanged.
 			renderLogs();
 			refreshLogs(true);
+			loadResourceHistory();
 		}
 	}
 
 	function setPage(page, initial) {
-		if (page !== 'apps' && page !== 'rules' && page !== 'test' && page !== 'logs') return;
+		if (page !== 'clean' && page !== 'apps' && page !== 'rules' && page !== 'tools' && page !== 'logs') return;
 		if (!initial && page === S.page) return;
+		if (page !== 'rules' && S.ruleSelectActive) clearRuleSelection();
 		paintPage(page, initial);
 		loadPageData(page);
 	}
@@ -3219,10 +3982,20 @@
 	}
 
 	function handleSheetClick(e) {
-		var target = e.target.closest && e.target.closest('[data-action],[data-app-mode],[data-rule-scope-mode],[data-pick-name],[data-pick-app]');
+		var target = e.target.closest && e.target.closest('[data-action],[data-app-mode],[data-rule-scope-mode],[data-pick-name],[data-pick-app],[data-pick-keep]');
 		if (!target) return;
 		if (target.hasAttribute('data-pick-app')) {
 			addAppRule(target.getAttribute('data-pick-app'));
+			return;
+		}
+		if (target.hasAttribute('data-pick-keep')) {
+			var keepPicked = target.getAttribute('data-pick-keep');
+			keepAdd(keepPicked).then(function (ok) {
+				if (ok && S.sheet && S.sheet.type === 'keepPicker') {
+					fillKeepPicker();
+					renderKeepList();
+				}
+			});
 			return;
 		}
 		if (target.hasAttribute('data-pick-name')) {
@@ -3265,6 +4038,42 @@
 		}
 		if (action === 'app-rule-remove') {
 			if (S.sheet && S.sheet.type === 'app') askRemoveAppRule(S.sheet.pkg);
+			return;
+		}
+		if (action === 'app-rule-add') {
+			addAppRule(target.getAttribute('data-pkg'));
+			return;
+		}
+		if (action === 'sheet-add-proc-rule') {
+			var procName = target.getAttribute('data-name') || '';
+			if (S.rules.some(function (r) { return r.name === procName; })) {
+				toast('已有同名进程规则', '');
+				return;
+			}
+			var procMain = procName.indexOf(':') < 0 ? '1' : '0';
+			var procChild = procMain === '1' ? '0' : '1';
+			withBusy(target, function () {
+				return api('rule-add', 'exact', procName, procMain, procChild).then(function () {
+					toast('已添加进程规则：' + procName, 'good');
+					return loadRules(true).then(function () { return refreshStatus(true); });
+				}).then(function () {
+					if (S.sheet && S.sheet.type === 'app') renderSheet(true);
+				}).catch(function (e) { toastError(e); });
+			});
+			return;
+		}
+		if (action === 'sheet-keep-toggle') {
+			var keepProc = target.getAttribute('data-name') || '';
+			var wasKept = S.keep.has(keepProc);
+			withBusy(target, function () {
+				return (wasKept ? keepRemove(keepProc) : keepAdd(keepProc)).then(function (ok) {
+					if (ok && S.sheet && S.sheet.type === 'app') renderSheet(true);
+				});
+			});
+			return;
+		}
+		if (action === 'full-clean-selected') {
+			askFullClean();
 			return;
 		}
 		if (action === 'sheet-kill-pid') {
@@ -3385,6 +4194,10 @@
 			var row = e.target.closest('.app-row');
 			if (!actionEl || !row) return;
 			var pkg = row.getAttribute('data-pkg');
+			if (actionEl.getAttribute('data-action') === 'quick-rule') {
+				addAppRule(pkg);
+				return;
+			}
 			if (actionEl.getAttribute('data-action') === 'open-app') {
 				S.sheet = { type: 'app', pkg: pkg };
 				renderSheet();
@@ -3424,28 +4237,82 @@
 		});
 		$('#btnPickProcess').addEventListener('click', function () { openPickProcess(this); });
 		$('#btnExport').addEventListener('click', function () { exportBackup(this); });
+		$('#btnImport').addEventListener('click', openImportSheet);
+		$('#btnFullMode').addEventListener('click', requestFullMode);
 		$('#btnResetRules').addEventListener('click', askResetRules);
 		$('#btnClearRules').addEventListener('click', askClearRules);
 		$('#btnAddAppRule').addEventListener('click', openAppPicker);
+		$('#btnKeepAdd').addEventListener('click', function () {
+			var input = $('#keepName');
+			var name = input ? input.value.trim() : '';
+			if (!name) {
+				toast('请输入完整进程名', 'error');
+				return;
+			}
+			withBusy(this, function () {
+				return keepAdd(name).then(function (ok) {
+					if (ok && input) input.value = '';
+				});
+			});
+		});
+		var keepInput = $('#keepName');
+		if (keepInput) {
+			keepInput.addEventListener('keydown', function (e) {
+				if (e.key === 'Enter') {
+					e.preventDefault();
+					$('#btnKeepAdd').click();
+				}
+			});
+		}
+		$('#btnPickKeep').addEventListener('click', function () { openKeepPicker(this); });
+		$('#keepList').addEventListener('click', function (e) {
+			var remove = e.target.closest && e.target.closest('[data-keep-remove]');
+			if (remove) askKeepRemove(remove.getAttribute('data-keep-remove'));
+		});
 		$('#ruleList').addEventListener('change', function (e) {
+			if (S.ruleSelectActive) return;
 			var input = e.target.closest('[data-rule-toggle]');
 			if (input) onRuleToggle(input);
 		});
 		$('#ruleList').addEventListener('click', function (e) {
+			if (S.ruleSelectActive) {
+				if (S.ruleIgnoreClick) { S.ruleIgnoreClick = false; return; }
+				if (S.ruleSelectType === 'process') {
+					var row = e.target.closest('[data-id]');
+					if (row) toggleRuleSelection('process', row.getAttribute('data-id'));
+				}
+				return;
+			}
 			var scopeBtn = e.target.closest('[data-rule-scope]');
 			if (scopeBtn) { openRuleScope(scopeBtn.getAttribute('data-rule-scope')); return; }
 			var del = e.target.closest('[data-rule-delete]');
 			if (del) onRuleDelete(del.getAttribute('data-rule-delete'));
 		});
 		$('#ruleApps').addEventListener('change', function (e) {
+			if (S.ruleSelectActive) return;
 			var input = e.target.closest && e.target.closest('[data-rule-app-enabled]');
 			if (input) onAppRuleSwitch(input.getAttribute('data-rule-app-enabled'), input);
 		});
 		$('#ruleApps').addEventListener('click', function (e) {
+			if (S.ruleSelectActive) {
+				if (S.ruleIgnoreClick) { S.ruleIgnoreClick = false; return; }
+				if (S.ruleSelectType === 'app') {
+					var appRow = e.target.closest('[data-pkg]');
+					if (appRow) toggleRuleSelection('app', appRow.getAttribute('data-pkg'));
+				}
+				return;
+			}
 			var open = e.target.closest && e.target.closest('[data-rule-app-open]');
 			if (!open) return;
 			showSheet('app', { pkg: open.getAttribute('data-rule-app-open') });
 		});
+		$('#btnRuleSelectionCancel').addEventListener('click', clearRuleSelection);
+		$('#ruleSelectionBar').addEventListener('click', function (e) {
+			var btn = e.target.closest('[data-rule-bulk]');
+			if (btn) applyRuleSelection(btn.getAttribute('data-rule-bulk'));
+		});
+		bindRuleLongPress($('#ruleList'), 'process', '.rule-row', 'data-id');
+		bindRuleLongPress($('#ruleApps'), 'app', '.rule-app', 'data-pkg');
 
 		$('#logTabs').addEventListener('click', function (e) {
 			var btn = e.target.closest('.seg-btn');
@@ -3475,9 +4342,12 @@
 		document.addEventListener('visibilitychange', function () {
 			if (document.hidden || !S.ready) return;
 			refreshStatus(true);
-			if (S.page === 'apps') loadResourceHistory();
+			if (S.page === 'logs') {
+				loadResourceHistory();
+				refreshLogs(true);
+			}
 			if (S.page === 'apps') refreshProcesses(true);
-			if (S.page === 'logs') refreshLogs(true);
+			if (S.page === 'rules') loadKeep(true);
 			if (S.page === 'rules' && !S.rulesLoaded) loadRules(true);
 		});
 	}
@@ -3533,6 +4403,7 @@
 			startTimers();
 			loadPageData(S.page);
 			loadResourceHistory();
+			loadKeep(true);
 			// Warm the other two pages after the interactive frame. This keeps
 			// the first paint fast while making later bottom-bar switches hit
 			// already-rendered data.

@@ -2,7 +2,7 @@
 # Process Sentinel shared library.
 # Target shell: Android mksh (/system/bin/sh). Do not replace with bash.
 
-PC_VERSION="1.3.4"
+PC_VERSION="1.3.5"
 PC_CONFIG_VERSION=3
 PC_POLL_SAVER="${SENTINEL_POLL_SAVER:-10}"
 PC_POLL_BALANCED="${SENTINEL_POLL_BALANCED:-5}"
@@ -10,7 +10,7 @@ PC_CUSTOM_DEFAULT_MS=500
 PC_OFF_INTERVAL="${SENTINEL_OFF_INTERVAL:-1800}"
 PC_PULSE_SECONDS="${SENTINEL_PULSE_SECONDS:-5}"
 PC_SCREEN_TICK="${SENTINEL_SCREEN_TICK:-30}"
-PC_SCAN_FULL_INTERVAL="${SENTINEL_SCAN_FULL_INTERVAL:-60}"
+PC_SCAN_FULL_INTERVAL="${SENTINEL_SCAN_FULL_INTERVAL:-300}"
 PC_PKG_REFRESH_INTERVAL="${SENTINEL_PKG_REFRESH_INTERVAL:-600}"
 PC_LOG_MAX_BYTES=524288
 PC_LOG_KEEP_LINES=2000
@@ -23,6 +23,7 @@ PC_BACKLIGHT="${SENTINEL_BACKLIGHT:-}"
 PC_CONFIG="$PC_DATA_DIR/config.conf"
 PC_RULES="$PC_DATA_DIR/rules.tsv"
 PC_APPS="$PC_DATA_DIR/apps.tsv"
+PC_KEEP="$PC_DATA_DIR/keep.tsv"
 PC_STATE="$PC_DATA_DIR/state/state.conf"
 PC_PID="$PC_DATA_DIR/state/watchdog.pid"
 PC_WATCHER_PID="$PC_DATA_DIR/state/watcher.pid"
@@ -84,7 +85,7 @@ pc_ensure_data() {
 	# builtin tests. mkdir/chmod/cp are needed only for first setup or repair;
 	# running those external commands on every poll dominated command startup.
 	if [ -f "$PC_SETUP_MARKER" ] && [ -f "$PC_CONFIG" ] && [ -f "$PC_RULES" ] \
-		&& [ -f "$PC_APPS" ] && [ -f "$PC_STATE" ] && [ -d "$PC_LOGS" ] \
+		&& [ -f "$PC_APPS" ] && [ -f "$PC_KEEP" ] && [ -f "$PC_STATE" ] && [ -d "$PC_LOGS" ] \
 		&& [ -d "$PC_BACKUP_DIR" ]; then
 		return 0
 	fi
@@ -99,8 +100,9 @@ pc_ensure_data() {
 	[ -f "$PC_CONFIG" ] || printf 'CONFIG_VERSION=3\nENABLED=1\nMODE=saver\nCUSTOM_MS=500\nCLEAN_PRESET=rules\nCLEAN_TARGET=child\n' > "$PC_CONFIG"
 	[ -f "$PC_RULES" ] || : > "$PC_RULES"
 	[ -f "$PC_APPS" ] || : > "$PC_APPS"
+	[ -f "$PC_KEEP" ] || : > "$PC_KEEP"
 	[ -f "$PC_STATE" ] || : > "$PC_STATE"
-	chmod 0600 "$PC_CONFIG" "$PC_RULES" "$PC_APPS" "$PC_STATE" 2>/dev/null
+	chmod 0600 "$PC_CONFIG" "$PC_RULES" "$PC_APPS" "$PC_KEEP" "$PC_STATE" 2>/dev/null
 	pc_migrate_legacy_scope
 	printf 'ready=v130\n' > "$PC_SETUP_MARKER" 2>/dev/null
 	chmod 0600 "$PC_SETUP_MARKER" 2>/dev/null
@@ -176,6 +178,23 @@ pc_now_cs() {
 	fi
 	NOW_CS=$(( $(date +%s) * 100 ))
 	return 0
+}
+
+# Linux exposes the most recently created PID as the last field of
+# /proc/loadavg. When it has not changed since the previous automatic pass,
+# no new process can have appeared, so the whole /proc scan can be skipped.
+# A periodic full scan still handles PID reuse, renames and exec changes.
+pc_read_last_created_pid() {
+	LAST_CREATED_PID=""
+	[ -r "$PC_PROC_ROOT/loadavg" ] || return 1
+	if IFS=' ' read -r _plc_1 _plc_2 _plc_3 _plc_4 LAST_CREATED_PID < "$PC_PROC_ROOT/loadavg" 2>/dev/null; then
+		pc_is_uint "$LAST_CREATED_PID" || {
+			LAST_CREATED_PID=""
+			return 1
+		}
+		return 0
+	fi
+	return 1
 }
 
 pc_wake_watchdog_now() {
@@ -1094,6 +1113,29 @@ pc_load_app_lists() {
 	return 0
 }
 
+pc_load_keep_list() {
+	set -A KP_NAMES --
+	KN_TOTAL=0
+	[ -r "$PC_KEEP" ] || return 0
+	while IFS= read -r _kp_name || [ -n "$_kp_name" ]; do
+		[ -n "$_kp_name" ] || continue
+		case "$_kp_name" in \#*) continue ;; esac
+		KP_NAMES[${#KP_NAMES[@]}]="$_kp_name"
+		KN_TOTAL=$(( KN_TOTAL + 1 ))
+	done < "$PC_KEEP"
+	return 0
+}
+
+pc_keep_contains() {
+	[ "$KN_TOTAL" -gt 0 ] || return 1
+	for _kp_name in "${KP_NAMES[@]}"; do
+		if [ "$PI_NAME" = "$_kp_name" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
 pc_match_rule() {
 	if [ "$PI_IS_MAIN" = "1" ]; then
 		_mr_exact="RL_EXACT_MAIN"
@@ -1178,8 +1220,6 @@ pc_clean_pass() {
 	CP_SCANNED=0
 	CP_TRUNCATED=0
 	pc_load_config
-	pc_load_rule_lists
-	pc_load_app_lists
 
 	# Automatic passes keep a persistent PID cache: process names rarely
 	# change, so only new PIDs need a cmdline read. A full pass still runs at
@@ -1253,7 +1293,22 @@ pc_clean_pass() {
 		PC_SCAN_HAS_FULL=1
 		if [ -n "${SECONDS+x}" ]; then PC_SCAN_LAST_FULL=$SECONDS; fi
 	fi
+	CP_SKIPPED=0
+	_cp_lastpid_ok=0
+	if [ "$CP_USE_CACHE" = "1" ] && pc_read_last_created_pid; then
+		_cp_lastpid_ok=1
+		if [ "$CP_FULL" != "1" ] && [ "${PC_SCAN_LAST_CREATED_PID:-}" = "$LAST_CREATED_PID" ]; then
+			CP_SKIPPED=1
+		fi
+		PC_SCAN_LAST_CREATED_PID=$LAST_CREATED_PID
+	fi
+	if [ "$CP_SKIPPED" != "1" ]; then
+		pc_load_rule_lists
+		pc_load_app_lists
+		pc_load_keep_list
+	fi
 
+	if [ "$CP_SKIPPED" != "1" ]; then
 	for _cp_path in "$PC_PROC_ROOT"/[0-9]*; do
 		[ -d "$_cp_path" ] || continue
 		_cp_pid=${_cp_path##*/}
@@ -1307,6 +1362,9 @@ pc_clean_pass() {
 				;;
 		esac
 		[ -n "$CP_MATCH" ] || continue
+		if [ "$CP_MODE" = "all" ] && [ "$CP_PRESET" != "rules" ] && pc_keep_contains; then
+			continue
+		fi
 		# UID 0 is protected. Reading status is deferred until a process
 		# actually matched, which avoids hundreds of needless status reads.
 		# Registered test processes are the one explicit exception (PID, name
@@ -1328,6 +1386,7 @@ pc_clean_pass() {
 				"GONE pid=$_cp_pid name=$PI_NAME match=$CP_MATCH (already exited)"
 		fi
 	done
+	fi
 
 	CP_END=$(date +%s)
 	CP_DURATION=$(( CP_END - CP_START ))
@@ -1351,7 +1410,7 @@ pc_clean_pass() {
 			"budget ${CP_BUDGET}s reached after $CP_SCANNED processes; remaining work skipped"
 	fi
 	pc_log_detail "$CP_STAMP" "$CP_SOURCE" \
-		"PASS mode=$CP_MODE preset=$CP_PRESET scanned=$CP_SCANNED killed=$CP_KILLED freed_kb=$CP_FREED duration=${CP_DURATION}s truncated=$CP_TRUNCATED full=$CP_FULL cache=$CP_USE_CACHE"
+		"PASS mode=$CP_MODE preset=$CP_PRESET scanned=$CP_SCANNED killed=$CP_KILLED freed_kb=$CP_FREED duration=${CP_DURATION}s truncated=$CP_TRUNCATED full=$CP_FULL cache=$CP_USE_CACHE skipped=$CP_SKIPPED"
 
 	PL_KILLED=$CP_KILLED
 	PL_FREED_KB=$CP_FREED
@@ -1367,6 +1426,7 @@ pc_clean_pass() {
 	set -A RL_FUZZY_CHILD --
 	AL_MAIN=""
 	AL_CHILD=""
+	set -A KP_NAMES --
 	return 0
 }
 
@@ -1590,6 +1650,18 @@ pc_write_backup() {
 				if [ "$_wb_first" = "1" ]; then _wb_first=0; else pc_emit ','; fi
 				pc_emit "    {\"package\":\"$_wb_pkg\",\"main\":$_wb_main_json,\"child\":$_wb_child_json,\"enabled\":$_wb_enabled_json}"
 			done < "$PC_APPS"
+		fi
+		pc_emit '  ],'
+		pc_emit '  "keep": ['
+		_wb_first=1
+		if [ -r "$PC_KEEP" ]; then
+			while IFS= read -r _wb_name || [ -n "$_wb_name" ]; do
+				[ -n "$_wb_name" ] || continue
+				case "$_wb_name" in \#*) continue ;; esac
+				_wb_name_json=$(pc_json_escape "$_wb_name")
+				if [ "$_wb_first" = "1" ]; then _wb_first=0; else pc_emit ','; fi
+				pc_emit "    \"$_wb_name_json\""
+			done < "$PC_KEEP"
 		fi
 		pc_emit '  ]'
 		pc_emit '}'
