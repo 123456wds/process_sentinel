@@ -79,7 +79,7 @@
 				<div class="page-head">
 					<div>
 						<h1 class="page-title">应用</h1>
-						<p class="page-sub">选应用，按主进程与子进程精细清理</p>
+						<p class="page-sub">按策略或规则清理应用进程</p>
 					</div>
 					<div class="live-chip" id="liveChip"><i></i><span id="liveText">连接中</span></div>
 				</div>
@@ -103,7 +103,7 @@
 						</button>
 						<button type="button" class="mode-btn" data-mode="balanced" aria-pressed="false">
 							<span class="mode-icon"><svg class="icon"><use href="#i-bolt"></use></svg></span>
-							<span class="mode-copy"><b>均衡高效</b><small id="balancedHint">亮屏每 3 秒</small></span>
+							<span class="mode-copy"><b>均衡高效</b><small id="balancedHint">亮屏每 5 秒</small></span>
 						</button>
 						<button type="button" class="mode-btn" data-mode="custom" aria-pressed="false">
 							<span class="mode-icon"><svg class="icon"><use href="#i-clock"></use></svg></span>
@@ -123,6 +123,45 @@
 						<svg class="icon"><use href="#i-moon"></use></svg>
 						<span id="scheduleText">息屏休眠 · 每 30 分钟唤醒 5 秒</span>
 					</div>
+				</article>
+
+				<article class="card clean-strategy-card" id="cleanStrategyCard">
+					<div class="section-head">
+						<div>
+							<h2>清理策略</h2>
+							<p class="section-sub" id="cleanStrategySummary">按规则 · 由各条规则决定范围</p>
+						</div>
+						<span class="tag" id="cleanPolicyTag">规则模式</span>
+					</div>
+					<div class="mode-segment clean-preset-segment" id="cleanPresetSegment" role="group" aria-label="清理方式">
+						<button type="button" class="mode-btn" data-clean-preset="normal" aria-pressed="false">
+							<span class="mode-icon"><svg class="icon"><use href="#i-apps"></use></svg></span>
+							<span class="mode-copy"><b>普通清理</b><small>仅用户应用</small></span>
+						</button>
+						<button type="button" class="mode-btn" data-clean-preset="deep" aria-pressed="false">
+							<span class="mode-icon"><svg class="icon"><use href="#i-shield"></use></svg></span>
+							<span class="mode-copy"><b>深度清理</b><small>含系统应用</small></span>
+						</button>
+						<button type="button" class="mode-btn" data-clean-preset="rules" aria-pressed="true">
+							<span class="mode-icon"><svg class="icon"><use href="#i-rules"></use></svg></span>
+							<span class="mode-copy"><b>按规则</b><small>自定义规则</small></span>
+						</button>
+					</div>
+					<div class="clean-target-row" id="cleanTargetRow">
+						<div class="clean-target-copy">
+							<b>清理对象</b>
+							<span id="cleanTargetHint">由各条规则决定</span>
+						</div>
+						<div class="segmented small" id="cleanTargetSegment" role="group" aria-label="清理对象">
+							<button type="button" class="seg-btn" data-clean-target="child" aria-pressed="false">仅子进程</button>
+							<button type="button" class="seg-btn" data-clean-target="both" aria-pressed="false">主+子进程</button>
+						</div>
+					</div>
+					<div class="callout warn clean-deep-warning" id="cleanDeepWarning" hidden>
+						<svg class="icon"><use href="#i-alert"></use></svg>
+						<p><b>深度清理</b>会处理系统应用进程。受保护的系统关键组件仍会跳过，但系统组件仍可能重启或短暂异常。</p>
+					</div>
+					<p class="field-note">普通清理：只处理用户安装的应用。深度清理：还会处理未被保护的系统应用。按规则：使用进程规则与应用规则。</p>
 				</article>
 
 				<article class="card selfcheck-card" id="selfcheckCard">
@@ -159,10 +198,12 @@
 							<svg class="icon"><use href="#i-refresh"></use></svg><span>热重载</span>
 						</button>
 						<button class="btn primary" id="btnCleanNow" type="button">
-							<svg class="icon"><use href="#i-bolt"></use></svg><span>按规则清除</span>
+							<svg class="icon"><use href="#i-bolt"></use></svg><span id="btnCleanNowLabel">按规则清除</span>
 						</button>
 					</div>
 				</article>
+
+
 
 				<article class="card resource-card" id="resourceCard">
 					<div class="section-head">
@@ -248,7 +289,7 @@
 					<p class="field-note">系统保护进程会被拒绝；输入应用 PID 时无需再填 UID。</p>
 				</article>
 
-				<p class="footer-note">进程哨兵 v1.3.3 · 作者 Fu＆DSH · 数据与规则仅保存在本机</p>
+				<p class="footer-note">进程哨兵 v1.3.4 · 作者 Fu＆DSH · 数据与规则仅保存在本机</p>
 			</section>
 
 			<!-- ============================== 规则 ============================== -->

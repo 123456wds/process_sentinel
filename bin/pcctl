@@ -89,6 +89,8 @@ enabled=$ENABLED
 mode=$MODE
 poll_interval=$_interval
 custom_ms=$_custom_ms
+clean_preset=$CLEAN_PRESET
+clean_target=$CLEAN_TARGET
 off_interval=$PC_OFF_INTERVAL
 pulse_seconds=$PC_PULSE_SECONDS
 running=$_running
@@ -224,6 +226,7 @@ cmd_rule_add() {
 	printf '%s\t1\t%s\t%s\t%s\t%s\n' "$_id" "$_mode" "$_name" "$_main" "$_child" >> "$PC_RULES"
 	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" \
 		"RULE ADD id=$_id mode=$_mode main=$_main child=$_child name=$_name"
+	pc_mark_scan_dirty
 	pc_lock_release
 	printf 'ok=1\nid=%s\n' "$_id"
 }
@@ -269,6 +272,7 @@ cmd_rule_update() {
 	else
 		pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "RULE DELETE id=$_id"
 	fi
+	pc_mark_scan_dirty
 	pc_lock_release
 	printf 'ok=1\n'
 }
@@ -308,6 +312,7 @@ cmd_rule_scope() {
 	chmod 0600 "$_tmp" 2>/dev/null
 	mv -f "$_tmp" "$PC_RULES"
 	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "RULE SCOPE id=$_id main=$_main child=$_child"
+	pc_mark_scan_dirty
 	pc_lock_release
 	pc_emit 'ok=1'
 }
@@ -326,6 +331,7 @@ cmd_rules_reset() {
 	chmod 0600 "$PC_RULES" 2>/dev/null
 	pc_load_rule_lists
 	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "RULES RESET total=$RL_TOTAL active=$RL_ACTIVE"
+	pc_mark_scan_dirty
 	pc_lock_release
 	printf 'ok=1\ntotal=%s\nactive=%s\nbackup=%s\n' "$RL_TOTAL" "$RL_ACTIVE" "$_bk"
 }
@@ -343,6 +349,7 @@ cmd_rules_clear() {
 	chmod 0600 "${PC_RULES}.tmp.$$" 2>/dev/null
 	mv -f "${PC_RULES}.tmp.$$" "$PC_RULES" 2>/dev/null || { pc_lock_release; fail "clear-failed"; }
 	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "RULES CLEAR total=0 active=0"
+	pc_mark_scan_dirty
 	pc_lock_release
 	printf 'ok=1\ntotal=0\nactive=0\nbackup=%s\nsdcard=%s\n' "$_bk" "$_bksd"
 }
@@ -391,6 +398,7 @@ cmd_app_set() {
 	chmod 0600 "$_tmp" 2>/dev/null
 	mv -f "$_tmp" "$PC_APPS"
 	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "APP SET package=$_pkg selected=$_en enabled=${_applied_enabled} main=$_main child=$_child"
+	pc_mark_scan_dirty
 	pc_lock_release
 	pc_emit 'ok=1'
 }
@@ -426,6 +434,7 @@ cmd_app_enable() {
 	chmod 0600 "$_tmp" 2>/dev/null
 	mv -f "$_tmp" "$PC_APPS"
 	pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "APP ENABLE package=$_pkg enabled=$_en"
+	pc_mark_scan_dirty
 	pc_lock_release
 	pc_emit 'ok=1'
 }
@@ -494,6 +503,31 @@ cmd_set() {
 			pc_lock_release
 			pc_wake_watchdog_now
 			printf 'ok=1\nmode=%s\npoll_interval=%s\ncustom_ms=%s\n' "$MODE" "$(pc_mode_interval)" "$CUSTOM_MS"
+			;;
+		clean-preset)
+			pc_valid_clean_preset "$_val" || fail "invalid-clean-preset"
+			pc_lock_acquire || fail "busy"
+			pc_load_config
+			CLEAN_PRESET=$_val
+			pc_save_config || { pc_lock_release; fail "write-failed"; }
+			pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "CLEAN preset=$CLEAN_PRESET target=$CLEAN_TARGET"
+			case "$CLEAN_PRESET" in
+				normal|deep) pc_packages_refresh >/dev/null 2>&1 || true ;;
+			esac
+			pc_mark_scan_dirty
+			pc_lock_release
+			printf 'ok=1\nclean_preset=%s\nclean_target=%s\n' "$CLEAN_PRESET" "$CLEAN_TARGET"
+			;;
+		clean-target)
+			pc_valid_clean_target "$_val" || fail "invalid-clean-target"
+			pc_lock_acquire || fail "busy"
+			pc_load_config
+			CLEAN_TARGET=$_val
+			pc_save_config || { pc_lock_release; fail "write-failed"; }
+			pc_log_detail "$(date '+%Y-%m-%d %H:%M:%S')" "config" "CLEAN preset=$CLEAN_PRESET target=$CLEAN_TARGET"
+			pc_mark_scan_dirty
+			pc_lock_release
+			printf 'ok=1\nclean_preset=%s\nclean_target=%s\n' "$CLEAN_PRESET" "$CLEAN_TARGET"
 			;;
 		*)
 			fail "invalid-key"

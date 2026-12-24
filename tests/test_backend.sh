@@ -51,7 +51,7 @@ case "$*" in
 	"list packages -3")
 		printf 'package:com.test.app\npackage:com.test.other\n' ;;
 	"list packages")
-		printf 'package:android\npackage:com.android.systemui\npackage:com.test.app\npackage:com.test.other\npackage:com.google.android.gms\n' ;;
+		printf 'package:android\npackage:com.android.systemui\npackage:com.test.app\npackage:com.test.other\npackage:com.test.sys\npackage:com.google.android.gms\n' ;;
 esac
 EOF
 cat > "$SHIM/inotifyd" <<'EOF'
@@ -130,16 +130,18 @@ spawn_sleeper() {
 echo "== 1. defaults and protected configuration =="
 	new_env
 	S=$(PCTL status)
-	has "version is 1.3.3" "$S" "version=1.3.3"
+	has "version is 1.3.4" "$S" "version=1.3.4"
 	has "default saver poll = 10s" "$S" "poll_interval=10"
 has "screen-off timer = 1800s" "$S" "off_interval=1800"
 has "screen-off pulse budget = 5s" "$S" "pulse_seconds=5"
 has "default rules" "$S" "rules_active=5"
 	has "default master enabled" "$S" "enabled=1"
+	has "default clean preset" "$S" "clean_preset=rules"
+	has "default clean target" "$S" "clean_target=child"
 	OUT=$(PCTL set mode fast 2>&1); RC=$?; rc_eq "invalid mode rejected" "$RC" 2 "$OUT"; has "invalid mode code" "$OUT" "error=invalid-mode"
 	OUT=$(PCTL set clean-main 0 2>&1); has "legacy global scope key rejected" "$OUT" "error=invalid-key"
 	if PCTL status | grep -q '^app_main='; then bad "global app_main field removed"; else ok "global app_main field removed"; fi
-	OUT=$(PCTL set mode balanced 2>&1); has "balanced interval = 3s" "$OUT" "poll_interval=3"
+	OUT=$(PCTL set mode balanced 2>&1); has "balanced interval = 5s" "$OUT" "poll_interval=5"
 	OUT=$(PCTL set mode custom 2>&1); has "custom mode accepted" "$OUT" "mode=custom"; has "custom default interval = 0.5s" "$OUT" "poll_interval=0.5"
 	OUT=$(PCTL set custom-ms 100 2>&1); has "custom minimum = every 0.1s" "$OUT" "poll_interval=0.1"; has "custom minimum persists" "$OUT" "custom_ms=100"
 	OUT=$(PCTL set custom-ms 1000 2>&1); has "custom maximum = every 1.0s" "$OUT" "poll_interval=1.0"
@@ -275,6 +277,63 @@ printf 'com.test.app\t1\t0\n' > "$SENTINEL_DATA/apps.tsv"
 if PCTL apps | grep -q '^selected	com.test.app	1	0	1$'; then ok "three-column legacy app row defaults to enabled"; else bad "legacy app row enabled default failed"; fi
 S=$(PCTL status); has "legacy app row counted as enabled" "$S" "apps_enabled=1"
 
+echo "== 3d. ordinary and deep cleanup presets =="
+new_env
+spawn_sleeper; PA=$LAST_PID; mkfake "$PA" "com.test.app" 10123
+spawn_sleeper; PB=$LAST_PID; mkfake "$PB" "com.test.app:push" 10123
+spawn_sleeper; PC=$LAST_PID; mkfake "$PC" "com.test.other" 10124
+spawn_sleeper; PD=$LAST_PID; mkfake "$PD" "com.test.sys" 10125
+spawn_sleeper; PE=$LAST_PID; mkfake "$PE" "com.test.sys:svc" 10125
+spawn_sleeper; PF=$LAST_PID; mkfake "$PF" "com.android.systemui" 1000
+PCTL rule-add exact com.test.app 1 0 >/dev/null
+OUT=$(PCTL set clean-preset nope 2>&1); RC=$?; rc_eq "invalid clean preset rejected" "$RC" 2 "$OUT"; has "invalid clean preset code" "$OUT" "error=invalid-clean-preset"
+OUT=$(PCTL set clean-target nope 2>&1); RC=$?; rc_eq "invalid clean target rejected" "$RC" 2 "$OUT"; has "invalid clean target code" "$OUT" "error=invalid-clean-target"
+OUT=$(PCTL set clean-preset normal 2>&1); has "ordinary preset accepted" "$OUT" "clean_preset=normal"
+OUT=$(PCTL set clean-target child 2>&1); has "child-only scope accepted" "$OUT" "clean_target=child"
+S=$(PCTL status); has "status carries clean preset" "$S" "clean_preset=normal"
+OUT=$(PCTL clean-now 2>&1); has "ordinary child cleanup kills only user children" "$OUT" "killed=1"
+if kill -0 "$PA" 2>/dev/null && ! kill -0 "$PB" 2>/dev/null && kill -0 "$PC" 2>/dev/null; then ok "ordinary child scope keeps user mains"; else bad "ordinary child scope mis-scoped user processes"; fi
+if kill -0 "$PD" 2>/dev/null && kill -0 "$PE" 2>/dev/null && kill -0 "$PF" 2>/dev/null; then ok "ordinary cleanup leaves system apps untouched"; else bad "ordinary cleanup touched system apps"; fi
+PCTL set clean-target both >/dev/null
+OUT=$(PCTL clean-now 2>&1); has "ordinary both cleanup kills user mains and children" "$OUT" "killed=2"
+if ! kill -0 "$PA" 2>/dev/null && ! kill -0 "$PC" 2>/dev/null; then ok "ordinary both scope cleans user mains"; else bad "ordinary both scope missed user mains"; fi
+if kill -0 "$PD" 2>/dev/null && kill -0 "$PE" 2>/dev/null; then ok "ordinary both scope still excludes system apps"; else bad "ordinary both scope touched system processes"; fi
+PCTL set clean-target child >/dev/null
+PCTL set clean-preset deep >/dev/null
+spawn_sleeper; PG=$LAST_PID; mkfake "$PG" "com.test.sys" 10125
+spawn_sleeper; PH=$LAST_PID; mkfake "$PH" "com.test.sys:worker" 10125
+OUT=$(PCTL clean-now 2>&1); has "deep child cleanup includes system children" "$OUT" "killed=2"
+if kill -0 "$PD" 2>/dev/null && kill -0 "$PG" 2>/dev/null && ! kill -0 "$PE" 2>/dev/null && ! kill -0 "$PH" 2>/dev/null; then ok "deep child scope cleans system children only"; else bad "deep child scope mis-scoped system processes"; fi
+if kill -0 "$PF" 2>/dev/null; then ok "protected system component survives deep cleanup"; else bad "protected system component was killed"; fi
+PCTL set clean-preset rules >/dev/null
+S=$(PCTL status); has "rules preset can be restored" "$S" "clean_preset=rules"
+
+echo "== 3e. incremental scan cache =="
+new_env
+mkfake 9801 "com.cachetest:a" 10901
+mkfake 9802 "com.cachetest:b" 10901
+SENTINEL_DATA="$SENTINEL_DATA" SENTINEL_PROC="$SENTINEL_PROC" SENTINEL_SDCARD_DIR="$SENTINEL_SDCARD_DIR" \
+mksh -c '
+	. "$1/bin/lib.sh"
+	pc_ensure_data
+	pc_load_state
+	pc_clean_pass auto all "" 1 1 0
+	pc_clean_pass auto all "" 1 1 0
+	: > "$PC_SCAN_DIRTY"
+	pc_clean_pass auto all "" 1 1 0
+' test "$ROOT"
+CACHELOG="$SENTINEL_DATA/logs/detail.log"
+if [ "$(grep -cE 'PASS mode=all preset=rules scanned=2 .*full=1 cache=1' "$CACHELOG")" = "2" ]; then
+	ok "incremental scan runs full at startup and after dirty marker"
+else
+	bad "scan cache did not run expected full passes"
+fi
+if grep -qE 'PASS mode=all preset=rules scanned=0 .*full=0 cache=1' "$CACHELOG"; then
+	ok "scan cache skips already scanned PIDs"
+else
+	bad "scan cache did not skip known PIDs"
+fi
+
 echo "== 4. backup JSON, log export, rules clear, migration, rollover =="
 new_env
 PCTL app-set com.test.app 1 1 0 >/dev/null
@@ -290,6 +349,8 @@ assert data["schema"] == 1 and data["name"] == "进程哨兵"
 assert len(data["rules"]) == 12 and data["apps"][0]["package"] == "com.test.app"
 assert data["apps"][0]["enabled"] is True
 assert data["config"]["mode"] == "saver"
+assert data["config"]["clean_preset"] == "rules"
+assert data["config"]["clean_target"] == "child"
 assert "cleanMain" not in data["config"] and "cleanChild" not in data["config"]
 weird = [r for r in data["rules"] if r["name"] == 'weird "name" \\ x'][0]
 assert weird["main"] is False and weird["child"] is True
@@ -324,7 +385,7 @@ printf 'com.test.app\t1\t1\n' > "$SENTINEL_DATA/apps.tsv"
 PCTL status >/dev/null
 if grep -q '^com.test.app	0	1	1$' "$SENTINEL_DATA/apps.tsv"; then ok "legacy global exclusion baked into app flags"; else bad "legacy scope migration failed"; fi
 if grep -q '^CLEAN_MAIN=' "$SENTINEL_DATA/config.conf"; then bad "legacy config keys removed"; else ok "legacy config keys removed"; fi
-grep -q '^CONFIG_VERSION=2$' "$SENTINEL_DATA/config.conf" && ok "config upgraded to version 2" || bad "config version missing"
+grep -q '^CONFIG_VERSION=3$' "$SENTINEL_DATA/config.conf" && ok "config upgraded to version 3" || bad "config version missing"
 
 echo "== 5. daemon, screen state, event wake and hot reload =="
 new_realproc_env
@@ -444,7 +505,9 @@ sleep 0.2
 echo "== 6. screen-off pulse budget (accelerated test only) =="
 new_env
 PCTL rule-add fuzzy budget-target >/dev/null
-for i in $(seq 1 420); do mkfake "$((900000 + i))" "com.budget-target:child$i" 10999; done
+# This has to exceed one second of scanning on a low-CPU-rate fake /proc
+# tree; the budget boundary is intentionally coarse (whole seconds).
+for i in $(seq 1 6000); do mkfake "$((900000 + i))" "com.budget-target:child$i" 10999; done
 printf '1\n' > "$SENTINEL_TEST_SCREEN_STATE"; printf '0\n' > "$SENTINEL_BACKLIGHT"
 export SENTINEL_OFF_INTERVAL=1 SENTINEL_PULSE_SECONDS=1 SENTINEL_POLL_SAVER=1 SENTINEL_SCREEN_TICK=1
 setsid mksh "$ROOT/bin/watchdog.sh" > "$WORK/budget-daemon.log" 2>&1 < /dev/null &

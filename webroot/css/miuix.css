@@ -734,6 +734,37 @@ main {
 .selfcheck-actions { display: flex; gap: 9px; margin-top: 14px; }
 .selfcheck-actions .btn { flex: 1; }
 
+.clean-strategy-card { padding: 18px 16px 14px; }
+.clean-preset-segment { margin-top: 13px; }
+.clean-preset-segment .mode-btn { padding: 9px 6px; gap: 5px; }
+.clean-preset-segment .mode-copy b { font-size: 12px; }
+.clean-preset-segment .mode-copy small { font-size: 9.5px; }
+.clean-preset-segment .mode-icon { width: 27px; height: 27px; }
+.clean-target-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	margin-top: 11px;
+	padding: 10px 11px;
+	border-radius: 14px;
+	background: var(--card-muted);
+}
+.clean-target-row.is-disabled { opacity: .6; }
+.clean-target-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.clean-target-copy b { font-size: 13px; font-weight: 500; line-height: 1.3; }
+.clean-target-copy span { color: var(--text-4); font-size: 11px; line-height: 1.3; }
+.clean-target-row .segmented { flex: 0 0 auto; padding: 2px; border-radius: 12px; background: var(--card); }
+.clean-target-row .seg-btn { min-height: 32px; padding: 0 10px; font-size: 12px; }
+.clean-target-row .seg-btn[aria-pressed="true"] {
+	background: var(--primary-soft);
+	color: var(--primary);
+	font-weight: 600;
+}
+.clean-target-row .seg-btn:disabled { opacity: .55; }
+.clean-deep-warning { margin-top: 10px; }
+.clean-strategy-card .field-note { margin-top: 10px; }
+
 .resource-card { padding: 18px 16px 14px; }
 .resource-metrics { grid-template-columns: 1fr 1fr; margin-top: 12px; }
 .resource-charts { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }

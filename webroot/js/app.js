@@ -4,14 +4,16 @@
 
 	var PCTL = '/data/adb/modules/process_sentinel/bin/pcctl';
 	var PAGE_SIZE = 40;
-	var MOCK_KEY = 'process_sentinel_mock_v7';
+	var MOCK_KEY = 'process_sentinel_mock_v8';
 	var LABEL_CACHE_KEY = 'process_sentinel_labels_v1';
 	var THEME_KEY = 'process_sentinel_theme';
-	var MODULE_VERSION = '1.3.3';
+	var MODULE_VERSION = '1.3.4';
 	var POLL_SAVER = 10;
-	var POLL_BALANCED = 3;
+	var POLL_BALANCED = 5;
 	var STATUS_REFRESH_MS = 1000;
 	var MODULE_AUTHOR = 'Fu＆DSH';
+	var CLEAN_PRESET_LABELS = { normal: '普通清理', deep: '深度清理', rules: '按规则' };
+	var CLEAN_TARGET_LABELS = { child: '仅子进程', both: '主进程+子进程' };
 
 	var $ = function (sel, root) { return (root || document).querySelector(sel); };
 	var $$ = function (sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); };
@@ -52,6 +54,26 @@
 	function toNum(value, fallback) {
 		var n = Number(value);
 		return Number.isFinite(n) ? n : (fallback || 0);
+	}
+
+	function cleanPresetOf(st) {
+		var value = st && st.clean_preset;
+		return (value === 'normal' || value === 'deep') ? value : 'rules';
+	}
+
+	function cleanTargetOf(st) {
+		return st && st.clean_target === 'both' ? 'both' : 'child';
+	}
+
+	function cleanActionLabel(st) {
+		var preset = cleanPresetOf(st);
+		return preset === 'normal' ? '普通清理' : (preset === 'deep' ? '深度清理' : '按规则清除');
+	}
+
+	function cleanStrategySummary(st) {
+		var preset = cleanPresetOf(st);
+		if (preset === 'rules') return '按规则 · 由各条规则决定范围';
+		return CLEAN_PRESET_LABELS[preset] + ' · ' + CLEAN_TARGET_LABELS[cleanTargetOf(st)];
 	}
 
 	function fmtPollSeconds(seconds) {
@@ -288,9 +310,11 @@
 			var prior = now - 420;
 			var priorStamp = stamp(prior);
 			return {
-				v: 7,
+				v: 8,
 				enabled: true,
 				mode: 'saver',
+				cleanPreset: 'rules',
+				cleanTarget: 'child',
 				running: true,
 				pid: 4127,
 				started_at: now - 7512,
@@ -418,8 +442,25 @@
 			if (!p.isMain && !f.child) return null;
 			return 'app:' + pkg;
 		}
+		function presetMatch(p) {
+			if (p.protected) return null;
+			var preset = data.cleanPreset === 'normal' || data.cleanPreset === 'deep' ? data.cleanPreset : '';
+			if (!preset) return null;
+			if (p.isMain && data.cleanTarget !== 'both') return null;
+			var base = baseOf(p.name), app = null;
+			for (var i = 0; i < data.installed.length; i++) {
+				if (data.installed[i].pkg === base) { app = data.installed[i]; break; }
+			}
+			if (!app) return null;
+			if (preset === 'normal' && app.type !== 'user') return null;
+			return 'preset:' + preset;
+		}
+
 		function resolveMatch(p, mode, target, mainFlag, childFlag) {
-			if (mode === 'all') return ruleMatch(p) || appMatch(p);
+			if (mode === 'all') {
+				if (data.cleanPreset === 'normal' || data.cleanPreset === 'deep') return presetMatch(p);
+				return ruleMatch(p) || appMatch(p);
+			}
 			if (mode === 'apps') return appMatch(p);
 			if (mode === 'app') {
 				if (baseOf(p.name) !== target) return null;
@@ -481,6 +522,8 @@
 			var appEnabled = Object.keys(data.apps).filter(function (pkg) { return data.apps[pkg].enabled !== false; }).length;
 			return [
 				'version=' + MODULE_VERSION, 'enabled=' + (data.enabled ? 1 : 0), 'mode=' + data.mode, 'poll_interval=' + interval, 'custom_ms=' + customMs,
+				'clean_preset=' + (data.cleanPreset === 'normal' || data.cleanPreset === 'deep' ? data.cleanPreset : 'rules'),
+				'clean_target=' + (data.cleanTarget === 'both' ? 'both' : 'child'),
 				'off_interval=1800', 'pulse_seconds=5', 'running=' + (data.running ? 1 : 0), 'pid=' + (data.running ? data.pid : ''),
 				'watcher=' + (data.running && data.enabled && data.screen === 'off' ? 1 : 0), 'screen=' + (data.screen || 'on'), 'phase=' + (data.phase || 'idle'),
 				'runtime_sec=' + (data.running ? Math.max(0, now - data.started_at) : 0), 'started_at=' + data.started_at,
@@ -639,6 +682,14 @@
 					if (cms < 100 || cms > 1000 || cms % 100 !== 0) return err('invalid-custom-ms');
 					data.customMs = cms; data.mode = 'custom';
 					addDetail(ts, 'config', 'CUSTOM poll_ms=' + cms + ' mode=custom');
+				} else if (key === 'clean-preset') {
+					if (val !== 'rules' && val !== 'normal' && val !== 'deep') return err('invalid-clean-preset');
+					data.cleanPreset = val;
+					addDetail(ts, 'config', 'CLEAN preset=' + val + ' target=' + (data.cleanTarget === 'both' ? 'both' : 'child'));
+				} else if (key === 'clean-target') {
+					if (val !== 'child' && val !== 'both') return err('invalid-clean-target');
+					data.cleanTarget = val;
+					addDetail(ts, 'config', 'CLEAN preset=' + (data.cleanPreset || 'rules') + ' target=' + val);
 				} else return err('invalid-key');
 				save(); return ok(['ok=1', key + '=' + val, 'running=' + (data.running ? 1 : 0), 'pid=' + (data.running ? data.pid : '')]);
 			}
@@ -868,6 +919,8 @@
 		pendingApps: {},
 		pendingRule: {},
 		pendingMode: false,
+		pendingCleanPreset: false,
+		pendingCleanTarget: false,
 		customDragging: false,
 		customDeferred: null,
 		fetch: { status: false, apps: false, processes: false, rules: false, logs: false, labels: false },
@@ -1045,12 +1098,23 @@
 		var rss = toInt(st.daemon_rss_kb, 0);
 		var cpu = null;
 		var prev = S.resourcePrev;
-		if (prev && prev.pid === pid && now > prev.t && ticks >= prev.ticks) {
-			var value = (ticks - prev.ticks) / (now - prev.t);
-			if (isFinite(value) && value >= 0) cpu = Math.min(100, value);
+		if (prev && prev.pid === pid) {
+			if (now > prev.t) {
+				if (ticks >= prev.ticks) {
+					var value = (ticks - prev.ticks) / (now - prev.t);
+					if (isFinite(value) && value >= 0) cpu = Math.min(100, value);
+				}
+				S.resourcePrev = { pid: pid, ticks: ticks, t: now };
+			} else {
+				// Multiple status reads can land in the same second; keep the
+				// previous tick baseline so the next interval still has a delta.
+				cpu = S.resourceNow && S.resourceNow.running && typeof S.resourceNow.cpuPct === 'number'
+					? S.resourceNow.cpuPct : null;
+			}
+		} else {
+			S.resourcePrev = { pid: pid, ticks: ticks, t: now };
 		}
 		S.resourceNow = { running: true, pid: pid, rssKb: rss, cpuPct: cpu, t: now };
-		S.resourcePrev = { pid: pid, ticks: ticks, t: now };
 		if (cpu !== null || rss > 0) {
 			var last = S.resourceHistory[S.resourceHistory.length - 1];
 			if (!last || last.t < now || last.pid !== pid) {
@@ -1104,6 +1168,28 @@
 		});
 		setText('saverHint', '亮屏每 ' + POLL_SAVER + ' 秒');
 		setText('balancedHint', '亮屏每 ' + POLL_BALANCED + ' 秒');
+		var cleanPreset = cleanPresetOf(st);
+		var cleanTarget = cleanTargetOf(st);
+		$$('#cleanPresetSegment .mode-btn').forEach(function (btn) {
+			btn.setAttribute('aria-pressed', btn.getAttribute('data-clean-preset') === cleanPreset ? 'true' : 'false');
+			btn.disabled = S.pendingCleanPreset;
+		});
+		$$('#cleanTargetSegment .seg-btn').forEach(function (btn) {
+			btn.setAttribute('aria-pressed', btn.getAttribute('data-clean-target') === cleanTarget ? 'true' : 'false');
+			btn.disabled = cleanPreset === 'rules' || S.pendingCleanTarget;
+		});
+		var cleanTargetRow = $('#cleanTargetRow');
+		if (cleanTargetRow) cleanTargetRow.classList.toggle('is-disabled', cleanPreset === 'rules');
+		setText('cleanStrategySummary', cleanStrategySummary(st));
+		setText('cleanTargetHint', cleanPreset === 'rules' ? '由各条规则决定' : CLEAN_TARGET_LABELS[cleanTarget]);
+		var cleanPolicyTag = $('#cleanPolicyTag');
+		if (cleanPolicyTag) {
+			cleanPolicyTag.textContent = cleanPreset === 'rules' ? '规则模式' : (cleanPreset === 'normal' ? '普通' : '深度');
+			cleanPolicyTag.className = 'tag' + (cleanPreset === 'normal' ? ' primary' : (cleanPreset === 'deep' ? ' fuzzy' : ''));
+		}
+		var cleanDeepWarning = $('#cleanDeepWarning');
+		if (cleanDeepWarning) cleanDeepWarning.hidden = cleanPreset !== 'deep';
+		setText('btnCleanNowLabel', cleanActionLabel(st));
 		var customPanel = $('#customPollPanel');
 		if (customPanel) customPanel.hidden = mode !== 'custom';
 		var customSlider = $('#customPollRange');
@@ -2065,11 +2151,35 @@
 		});
 	}
 
-	function askCleanNow(btn) {
+	function askCleanNow(btn, after) {
+		var finish = function (res, label) {
+			var k = toInt(res.killed, 0);
+			var text = k > 0
+				? (label ? label + '：' : '已') + '清理 ' + k + ' 个进程 · 释放 ' + fmtKB(res.freed_kb)
+				: (label ? label + '：' : '') + '没有匹配的进程';
+			toast(text, k > 0 ? 'good' : '');
+			if (after) return after();
+		};
+		if (cleanPresetOf(S.status) !== 'rules') {
+			var label = cleanActionLabel(S.status);
+			confirmDialog({
+				title: label + '？',
+				text: '将按当前清理策略（' + cleanStrategySummary(S.status) + '）立即执行一次，可能结束正在运行的应用进程。',
+				confirmLabel: '立即清理',
+				danger: true,
+				onConfirm: function () {
+					return withBusy(btn, function () {
+						return performCleanNow().then(function (res) {
+							return finish(res, label);
+						});
+					});
+				}
+			});
+			return;
+		}
 		return withBusy(btn, function () {
 			return performCleanNow().then(function (res) {
-				var k = toInt(res.killed, 0);
-				toast(k > 0 ? ('已清理 ' + k + ' 个进程 · 释放 ' + fmtKB(res.freed_kb)) : '没有匹配的进程', k > 0 ? 'good' : '');
+				return finish(res, '');
 			});
 		});
 	}
@@ -2306,20 +2416,30 @@
 			tone: 'warn', title: '自动清理已暂停',
 			desc: '在应用页打开“自动清理”总开关后，看门狗才会轮询。'
 		});
-		checks.push(active > 0 ? {
-			tone: 'ok', title: '进程规则已启用',
-			desc: '启用 ' + active + ' 条 / 共 ' + total + ' 条进程规则'
-		} : {
-			tone: 'warn', title: '没有启用的进程规则',
-			desc: '已启用的应用规则仍会清理；也可以在规则页添加或启用进程规则。'
-		});
-		checks.push(appEnabled > 0 ? {
-			tone: 'ok', title: '应用规则已启用',
-			desc: '启用 ' + appEnabled + ' 条 / 共 ' + appTotal + ' 条应用规则'
-		} : {
-			tone: 'warn', title: '没有启用的应用规则',
-			desc: '在规则页添加应用规则，并按需要实时调整主进程 / 子进程范围。'
-		});
+		var preset = cleanPresetOf(st);
+		if (preset === 'rules') {
+			checks.push(active > 0 ? {
+				tone: 'ok', title: '进程规则已启用',
+				desc: '启用 ' + active + ' 条 / 共 ' + total + ' 条进程规则'
+			} : {
+				tone: 'warn', title: '没有启用的进程规则',
+				desc: '已启用的应用规则仍会清理；也可以在规则页添加或启用进程规则。'
+			});
+			checks.push(appEnabled > 0 ? {
+				tone: 'ok', title: '应用规则已启用',
+				desc: '启用 ' + appEnabled + ' 条 / 共 ' + appTotal + ' 条应用规则'
+			} : {
+				tone: 'warn', title: '没有启用的应用规则',
+				desc: '在规则页添加应用规则，并按需要实时调整主进程 / 子进程范围。'
+			});
+		} else {
+			checks.push({
+				tone: preset === 'deep' ? 'warn' : 'ok',
+				title: preset === 'normal' ? '普通清理已启用' : '深度清理已启用',
+				desc: '清理对象：' + CLEAN_TARGET_LABELS[cleanTargetOf(st)] +
+					'；按安装来源自动选择' + (preset === 'deep' ? '用户应用与未被保护的系统应用' : '用户安装应用') + '。'
+			});
+		}
 		if (running && enabled) {
 			if (st.screen === 'off') {
 				checks.push({
@@ -2385,7 +2505,7 @@
 	function buildSelfcheckSheet() {
 		var st = S.status;
 		var d = S.doctor;
-		var html = sheetHead('shield', '运行自检', '看门狗 · 规则 · 屏幕保护 · 资源占用', '');
+		var html = sheetHead('shield', '运行自检', '看门狗 · 清理策略 · 屏幕保护 · 资源占用', '');
 		if (S.selfcheck.loading) {
 			html += '<div class="empty" style="margin-top:16px"><span class="spinner"></span><b>正在运行自检</b><span>读取看门狗、规则和屏幕保护状态…</span></div>';
 			return html;
@@ -2408,10 +2528,12 @@
 				ic(iconName) + '</span><div class="check-copy"><b>' + esc(c.title) + '</b><span>' + esc(c.desc) + '</span></div></div>';
 		});
 		html += '</div>';
-		html += '<div class="callout info" style="margin-top:14px">' + ic('info') + '<p><b>主动清理</b><br>按当前全部规则清理一次，不等待下一次轮询，也不会改变轮询节奏。</p></div>';
+		var actionLabel = cleanActionLabel(st);
+		html += '<div class="callout info" style="margin-top:14px">' + ic('info') + '<p><b>主动清理</b><br>' +
+			esc(cleanStrategySummary(st)) + '；立即执行一次，不等待下一次轮询，也不会改变轮询节奏。</p></div>';
 		html += '<div class="sheet-actions">' +
 			'<button type="button" class="btn secondary" data-action="sheet-reload">' + ic('refresh') + '<span>热重载</span></button>' +
-			'<button type="button" class="btn primary" data-action="sheet-clean-now">' + ic('bolt') + '<span>按规则清除</span></button>' +
+			'<button type="button" class="btn primary" data-action="sheet-clean-now">' + ic('bolt') + '<span>' + esc(actionLabel) + '</span></button>' +
 			'</div>' +
 			'<button type="button" class="btn ghost full" data-action="selfcheck-refresh">' + ic('shield') + '<span>重新检测</span></button>' +
 			'<p class="sheet-note" style="text-align:center">上次检测 ' + fmtClock(S.selfcheck.at / 1000) + ' · 模块 v' + esc(d.version || MODULE_VERSION) +
@@ -2797,6 +2919,60 @@
 		});
 	}
 
+	function changeCleanPreset(preset) {
+		if (S.pendingCleanPreset || !S.status) return;
+		if (preset !== 'normal' && preset !== 'deep' && preset !== 'rules') return;
+		if (cleanPresetOf(S.status) === preset) return;
+		var apply = function () {
+			S.pendingCleanPreset = true;
+			S.status.clean_preset = preset;
+			applyStatus(S.status);
+			return api('set', 'clean-preset', preset).then(function () {
+				toast(preset === 'normal' ? '已启用普通清理' : (preset === 'deep' ? '已启用深度清理' : '已切换到按规则清理'),
+					preset === 'deep' ? 'warn' : 'good');
+				return refreshStatus(true);
+			}).catch(function (e) {
+				toastError(e);
+				return refreshStatus(true);
+			}).then(function () {
+				S.pendingCleanPreset = false;
+				if (S.status) applyStatus(S.status);
+				if (S.sheet && S.sheet.type === 'selfcheck') renderSheet(true);
+			});
+		};
+		if (preset === 'rules') {
+			apply();
+			return;
+		}
+		confirmDialog({
+			title: preset === 'normal' ? '启用普通清理？' : '启用深度清理？',
+			text: preset === 'normal'
+				? '普通清理会自动清理所有用户安装的应用进程（保护名单除外），包括正在使用的应用。之后可随时切回按规则。'
+				: '深度清理会自动清理用户应用以及未被保护名单保护的系统应用，可能导致系统组件重启或短暂异常；系统关键组件仍会跳过。',
+			confirmLabel: preset === 'normal' ? '启用普通清理' : '启用深度清理',
+			danger: preset === 'deep',
+			onConfirm: apply
+		});
+	}
+
+	function changeCleanTarget(target) {
+		if (S.pendingCleanTarget || !S.status) return;
+		if (target !== 'child' && target !== 'both') return;
+		if (cleanPresetOf(S.status) === 'rules' || cleanTargetOf(S.status) === target) return;
+		S.pendingCleanTarget = true;
+		S.status.clean_target = target;
+		applyStatus(S.status);
+		api('set', 'clean-target', target).then(function () {
+			return refreshStatus(true);
+		}).catch(function (e) {
+			toastError(e);
+			return refreshStatus(true);
+		}).then(function () {
+			S.pendingCleanTarget = false;
+			if (S.status) applyStatus(S.status);
+		});
+	}
+
 	function updateCustomPollPreview(tenths) {
 		var value = Math.max(1, Math.min(10, toInt(tenths, 5)));
 		var ms = value * 100;
@@ -3103,13 +3279,7 @@
 		if (action === 'selfcheck-open') { openSelfcheck(); return; }
 		if (action === 'sheet-reload') { askReload(); return; }
 		if (action === 'sheet-clean-now') {
-			withBusy(target, function () {
-				return performCleanNow().then(function (res) {
-					var k = toInt(res.killed, 0);
-					toast(k > 0 ? ('已清理 ' + k + ' 个进程 · 释放 ' + fmtKB(res.freed_kb)) : '没有匹配的进程', k > 0 ? 'good' : '');
-					return refreshSelfcheck();
-				});
-			});
+			askCleanNow(target, function () { return refreshSelfcheck(); });
 		}
 	}
 
@@ -3139,6 +3309,14 @@
 		$('#modeSegment').addEventListener('click', function (e) {
 			var btn = e.target.closest('.mode-btn');
 			if (btn) changeMode(btn.getAttribute('data-mode'));
+		});
+		$('#cleanPresetSegment').addEventListener('click', function (e) {
+			var btn = e.target.closest('.mode-btn');
+			if (btn && !btn.disabled) changeCleanPreset(btn.getAttribute('data-clean-preset'));
+		});
+		$('#cleanTargetSegment').addEventListener('click', function (e) {
+			var btn = e.target.closest('.seg-btn');
+			if (btn && !btn.disabled) changeCleanTarget(btn.getAttribute('data-clean-target'));
 		});
 		$('#btnTheme').addEventListener('click', toggleTheme);
 		var customRange = $('#customPollRange');

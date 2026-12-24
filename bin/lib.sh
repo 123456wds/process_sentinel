@@ -2,14 +2,16 @@
 # Process Sentinel shared library.
 # Target shell: Android mksh (/system/bin/sh). Do not replace with bash.
 
-PC_VERSION="1.3.3"
-PC_CONFIG_VERSION=2
+PC_VERSION="1.3.4"
+PC_CONFIG_VERSION=3
 PC_POLL_SAVER="${SENTINEL_POLL_SAVER:-10}"
-PC_POLL_BALANCED="${SENTINEL_POLL_BALANCED:-3}"
+PC_POLL_BALANCED="${SENTINEL_POLL_BALANCED:-5}"
 PC_CUSTOM_DEFAULT_MS=500
 PC_OFF_INTERVAL="${SENTINEL_OFF_INTERVAL:-1800}"
 PC_PULSE_SECONDS="${SENTINEL_PULSE_SECONDS:-5}"
 PC_SCREEN_TICK="${SENTINEL_SCREEN_TICK:-30}"
+PC_SCAN_FULL_INTERVAL="${SENTINEL_SCAN_FULL_INTERVAL:-60}"
+PC_PKG_REFRESH_INTERVAL="${SENTINEL_PKG_REFRESH_INTERVAL:-600}"
 PC_LOG_MAX_BYTES=524288
 PC_LOG_KEEP_LINES=2000
 
@@ -35,6 +37,10 @@ PC_SIMPLE_LOG="$PC_LOGS/simple.log"
 PC_CLEANED_LOG="$PC_LOGS/cleaned.log"
 PC_DAEMON_LOG="$PC_LOGS/watchdog.log"
 PC_RESOURCE_LOG="$PC_LOGS/resource.log"
+PC_SCAN_DIRTY="$PC_DATA_DIR/state/scan.dirty"
+PC_PKG_CACHE="$PC_DATA_DIR/state/packages"
+PC_PKG_CACHE_ALL="$PC_PKG_CACHE/all"
+PC_PKG_CACHE_USER="$PC_PKG_CACHE/user"
 PC_BACKUP_DIR="$PC_DATA_DIR/backups"
 PC_MIGRATION_MARKER="$PC_DATA_DIR/state/.v110-migrated"
 PC_SETUP_MARKER="$PC_DATA_DIR/state/.v130-ready"
@@ -90,7 +96,7 @@ pc_ensure_data() {
 		[ -f "$PC_RULES" ] || cp "$MODDIR/defaults/rules.tsv" "$PC_RULES" 2>/dev/null
 		[ -f "$PC_APPS" ] || cp "$MODDIR/defaults/apps.tsv" "$PC_APPS" 2>/dev/null
 	fi
-	[ -f "$PC_CONFIG" ] || printf 'CONFIG_VERSION=2\nENABLED=1\nMODE=saver\nCUSTOM_MS=500\n' > "$PC_CONFIG"
+	[ -f "$PC_CONFIG" ] || printf 'CONFIG_VERSION=3\nENABLED=1\nMODE=saver\nCUSTOM_MS=500\nCLEAN_PRESET=rules\nCLEAN_TARGET=child\n' > "$PC_CONFIG"
 	[ -f "$PC_RULES" ] || : > "$PC_RULES"
 	[ -f "$PC_APPS" ] || : > "$PC_APPS"
 	[ -f "$PC_STATE" ] || : > "$PC_STATE"
@@ -240,6 +246,79 @@ pc_valid_rule_name() {
 	return 0
 }
 
+pc_valid_clean_preset() {
+	case "${1:-}" in rules|normal|deep) return 0 ;; esac
+	return 1
+}
+
+pc_valid_clean_target() {
+	case "${1:-}" in child|both) return 0 ;; esac
+	return 1
+}
+
+# Write commands touch this marker so the long-lived watchdog knows that
+# already-scanned PIDs must be re-evaluated (rules or preset changed).
+pc_mark_scan_dirty() {
+	[ -d "$PC_DATA_DIR/state" ] || return 0
+	: > "$PC_SCAN_DIRTY" 2>/dev/null
+	chmod 0600 "$PC_SCAN_DIRTY" 2>/dev/null
+	return 0
+}
+
+pc_packages_cache_ready() {
+	[ -d "$PC_PKG_CACHE_ALL" ] && [ -d "$PC_PKG_CACHE_USER" ]
+}
+
+# Build the package classification once, not on every polling pass. Each
+# package becomes an empty marker file so process matching only costs a
+# single stat instead of a linear scan through hundreds of package names.
+pc_packages_refresh() {
+	_pr_pm=$(command -v pm 2>/dev/null || true)
+	[ -n "$_pr_pm" ] || _pr_pm=/system/bin/pm
+	[ -x "$_pr_pm" ] || return 1
+	_pr_tmp="${PC_PKG_CACHE}.tmp.$$"
+	rm -rf "$_pr_tmp" 2>/dev/null
+	mkdir -p "$_pr_tmp/all" "$_pr_tmp/user" 2>/dev/null || {
+		rm -rf "$_pr_tmp" 2>/dev/null
+		return 1
+	}
+	_pr_count=0
+	for _pr_line in $("$_pr_pm" list packages 2>/dev/null); do
+		_pr_pkg=${_pr_line#package:}
+		pc_valid_pkg "$_pr_pkg" || continue
+		: > "$_pr_tmp/all/$_pr_pkg" 2>/dev/null || continue
+		_pr_count=$(( _pr_count + 1 ))
+	done
+	if [ "$_pr_count" -le 0 ]; then
+		rm -rf "$_pr_tmp" 2>/dev/null
+		return 1
+	fi
+	for _pr_line in $("$_pr_pm" list packages -3 2>/dev/null); do
+		_pr_pkg=${_pr_line#package:}
+		pc_valid_pkg "$_pr_pkg" || continue
+		[ -e "$_pr_tmp/all/$_pr_pkg" ] || continue
+		: > "$_pr_tmp/user/$_pr_pkg" 2>/dev/null
+	done
+	chmod 0700 "$_pr_tmp" "$_pr_tmp/all" "$_pr_tmp/user" 2>/dev/null
+	rm -rf "$PC_PKG_CACHE" 2>/dev/null
+	mv "$_pr_tmp" "$PC_PKG_CACHE" 2>/dev/null || {
+		rm -rf "$_pr_tmp" 2>/dev/null
+		return 1
+	}
+	pc_mark_scan_dirty
+	return 0
+}
+
+pc_match_pkg_level() {
+	case "${1:-}" in normal|deep) ;; *) return 1 ;; esac
+	pc_valid_pkg "$PI_BASE" || return 1
+	if [ "$1" = "normal" ]; then
+		[ -e "$PC_PKG_CACHE_USER/$PI_BASE" ]
+	else
+		[ -e "$PC_PKG_CACHE_ALL/$PI_BASE" ]
+	fi
+}
+
 pc_fmt_mb() {
 	_fm_kb=${1:-0}
 	pc_is_uint "$_fm_kb" || _fm_kb=0
@@ -255,6 +334,8 @@ pc_load_config() {
 	ENABLED=1
 	MODE=saver
 	CUSTOM_MS=$PC_CUSTOM_DEFAULT_MS
+	CLEAN_PRESET=rules
+	CLEAN_TARGET=child
 	CONFIG_VERSION=0
 	[ -r "$PC_CONFIG" ] || return 0
 	while IFS='=' read -r _lc_key _lc_val || [ -n "$_lc_key" ]; do
@@ -268,6 +349,12 @@ pc_load_config() {
 			CUSTOM_MS)
 				if pc_valid_custom_ms "$_lc_val"; then CUSTOM_MS=$_lc_val; fi
 				;;
+			CLEAN_PRESET)
+				if pc_valid_clean_preset "$_lc_val"; then CLEAN_PRESET=$_lc_val; fi
+				;;
+			CLEAN_TARGET)
+				if pc_valid_clean_target "$_lc_val"; then CLEAN_TARGET=$_lc_val; fi
+				;;
 			CONFIG_VERSION) pc_is_uint "$_lc_val" && CONFIG_VERSION=$_lc_val ;;
 		esac
 	done < "$PC_CONFIG"
@@ -280,6 +367,8 @@ pc_save_config() {
 ENABLED=$ENABLED
 MODE=$MODE
 CUSTOM_MS=$CUSTOM_MS
+CLEAN_PRESET=$CLEAN_PRESET
+CLEAN_TARGET=$CLEAN_TARGET
 CONFIG_VERSION=$PC_CONFIG_VERSION" | pc_atomic_write "$PC_CONFIG"
 }
 
@@ -832,9 +921,7 @@ pc_pid_is_protected_pkg() {
 	case "${1:-}" in
 		android|\
 		com.android.systemui|com.android.phone|com.android.settings|\
-		com.android.providers.settings|com.android.providers.telephony|\
-		com.android.providers.contacts|com.android.providers.downloads|\
-		com.android.providers.media.module|com.android.providers.userdictionary|\
+		com.android.providers.*|com.android.server.*|\
 		com.android.networkstack|com.google.android.networkstack|\
 		com.android.networkstack.tethering|com.android.networkstack.permissionconfig|\
 		com.android.bluetooth|com.android.nfc|com.android.se|\
@@ -844,13 +931,25 @@ pc_pid_is_protected_pkg() {
 		com.android.keychain|com.android.certinstaller|com.android.vpndialogs|\
 		com.android.wifi.resources|com.android.safetycenter.resources|\
 		com.google.android.gms|com.google.android.gsf|com.android.vending|\
-		com.android.inputmethod.latin|com.google.android.inputmethod.latin|\
-		com.sohu.inputmethod.sogou|com.baidu.input|com.iflytek.inputmethod|\
+		com.android.inputmethod.*|com.google.android.inputmethod.*|\
+		com.sohu.inputmethod.*|com.baidu.input*|com.iflytek.inputmethod*|\
+		com.oplus.inputmethod*|com.coloros.inputmethod*|com.miui.inputmethod*|\
+		com.samsung.android.honeyboard*|\
+		com.android.launcher|com.android.launcher3|com.android.launcher3.*|\
+		com.google.android.apps.nexuslauncher|\
+		com.oppo.launcher|com.coloros.launcher|com.oplus.launcher|\
+		com.huawei.android.launcher|com.hihonor.android.launcher|\
+		com.sec.android.app.launcher|com.vivo.launcher|com.bbk.launcher2|\
+		com.motorola.launcher3|com.android.keyguard|com.android.keyguard*|\
+		com.android.webview|com.google.android.webview|\
+		com.android.cellbroadcastreceiver|com.android.cellbroadcastreceiver.*|\
+		com.android.mtp|com.android.sharedstoragebackup|\
 		com.miui.home|com.miui.securitycenter|com.miui.securitycore|\
 		com.miui.powerkeeper|com.miui.rom|\
 		com.topjohnwu.magisk|io.github.a13e300.ksuwebui|\
 		com.dergoogler.mmrl|com.dergoogler.mmrl.webui|\
 		me.weishu.kernelsu|com.rifsxd.ksunext|me.bmax.apatch|\
+		me.yuki.fina|\
 		com.kingroot.kinguser|eu.chainfire.supersu|com.kingo.root)
 			return 0
 			;;
@@ -1082,10 +1181,86 @@ pc_clean_pass() {
 	pc_load_rule_lists
 	pc_load_app_lists
 
+	# Automatic passes keep a persistent PID cache: process names rarely
+	# change, so only new PIDs need a cmdline read. A full pass still runs at
+	# startup, after rule/config changes, and at a bounded interval so PID
+	# reuse and missed changes are repaired. Manual and pulse passes always do
+	# a full scan.
+	CP_PRESET=rules
+	CP_USE_CACHE=0
+	CP_FULL=1
+	_cp_force_full=0
+	case "$CP_MODE" in
+		all)
+			if [ "$CLEAN_PRESET" = "normal" ] || [ "$CLEAN_PRESET" = "deep" ]; then
+				CP_PRESET=$CLEAN_PRESET
+			fi
+			;;
+	esac
+	if [ "$CP_PRESET" != "rules" ]; then
+		_cp_pkg_refresh=0
+		if ! pc_packages_cache_ready; then
+			_cp_pkg_refresh=1
+		elif [ "$CP_SOURCE" = "manual" ]; then
+			_cp_pkg_refresh=1
+		elif [ -n "${SECONDS+x}" ]; then
+			_cp_pkg_last=${PC_PKG_LAST_REFRESH:-0}
+			if [ "$_cp_pkg_last" -eq 0 ]; then
+				PC_PKG_LAST_REFRESH=$SECONDS
+			elif [ $(( SECONDS - _cp_pkg_last )) -ge "$PC_PKG_REFRESH_INTERVAL" ]; then
+				_cp_pkg_refresh=1
+			fi
+		fi
+		if [ "$_cp_pkg_refresh" = "1" ]; then
+			if pc_packages_refresh; then
+				_cp_force_full=1
+				if [ -n "${SECONDS+x}" ]; then PC_PKG_LAST_REFRESH=$SECONDS; fi
+			fi
+		fi
+	fi
+	case "$CP_SOURCE" in
+		auto)
+			CP_USE_CACHE=1
+			CP_FULL=0
+			if [ "${PC_SCAN_HAS_FULL:-0}" != "1" ] || [ -f "$PC_SCAN_DIRTY" ]; then
+				CP_FULL=1
+			fi
+			if [ "$CP_PRESET" != "${PC_LAST_PRESET:-$CP_PRESET}" ]; then
+				CP_FULL=1
+			fi
+			if [ "$CP_PRESET" != "rules" ] && [ "$CLEAN_TARGET" != "${PC_LAST_TARGET:-$CLEAN_TARGET}" ]; then
+				CP_FULL=1
+			fi
+			if [ -n "${SECONDS+x}" ]; then
+				if [ $(( SECONDS - ${PC_SCAN_LAST_FULL:-0} )) -ge "$PC_SCAN_FULL_INTERVAL" ]; then
+					CP_FULL=1
+				fi
+			else
+				PC_SCAN_PASS_COUNT=$(( ${PC_SCAN_PASS_COUNT:-0} + 1 ))
+				if [ "$PC_SCAN_PASS_COUNT" -ge 20 ]; then
+					CP_FULL=1
+					PC_SCAN_PASS_COUNT=0
+				fi
+			fi
+			;;
+	esac
+	if [ "$_cp_force_full" = "1" ]; then CP_FULL=1; fi
+	PC_LAST_PRESET=$CP_PRESET
+	if [ "$CP_PRESET" != "rules" ]; then PC_LAST_TARGET=$CLEAN_TARGET; fi
+	if [ "$CP_USE_CACHE" = "1" ] && [ "$CP_FULL" = "1" ]; then
+		set -A PC_SCAN_SEEN --
+		rm -f "$PC_SCAN_DIRTY" 2>/dev/null
+		PC_SCAN_HAS_FULL=1
+		if [ -n "${SECONDS+x}" ]; then PC_SCAN_LAST_FULL=$SECONDS; fi
+	fi
+
 	for _cp_path in "$PC_PROC_ROOT"/[0-9]*; do
 		[ -d "$_cp_path" ] || continue
 		_cp_pid=${_cp_path##*/}
 		pc_is_uint "$_cp_pid" || continue
+		if [ "$CP_USE_CACHE" = "1" ] && [ "$CP_FULL" != "1" ] && [ "${PC_SCAN_SEEN[$_cp_pid]:-0}" = "1" ]; then
+			continue
+		fi
 		if [ "$CP_DEADLINE" -gt 0 ] && [ $(( CP_SCANNED % 8 )) -eq 0 ]; then
 			if [ "$CP_CLOCK" = "seconds" ]; then
 				_cp_now=$SECONDS
@@ -1098,12 +1273,21 @@ pc_clean_pass() {
 			fi
 		fi
 		CP_SCANNED=$(( CP_SCANNED + 1 ))
+		if [ "$CP_USE_CACHE" = "1" ]; then PC_SCAN_SEEN[$_cp_pid]=1; fi
 		pc_proc_name "$_cp_pid" || continue
 		[ "$PI_PROTECTED" = "0" ] || continue
 		CP_MATCH=""
 		case "$CP_MODE" in
 			all)
-				if pc_match_rule; then
+				if [ "$CP_PRESET" != "rules" ]; then
+					_cp_scope_ok=1
+					if [ "$PI_IS_MAIN" = "1" ] && [ "$CLEAN_TARGET" != "both" ]; then
+						_cp_scope_ok=0
+					fi
+					if [ "$_cp_scope_ok" = "1" ] && pc_match_pkg_level "$CP_PRESET"; then
+						CP_MATCH="$CP_PRESET:$PI_BASE"
+					fi
+				elif pc_match_rule; then
 					CP_MATCH=$PM_MATCH
 				elif pc_match_app; then
 					CP_MATCH=$PM_MATCH
@@ -1167,7 +1351,7 @@ pc_clean_pass() {
 			"budget ${CP_BUDGET}s reached after $CP_SCANNED processes; remaining work skipped"
 	fi
 	pc_log_detail "$CP_STAMP" "$CP_SOURCE" \
-		"PASS mode=$CP_MODE scanned=$CP_SCANNED killed=$CP_KILLED freed_kb=$CP_FREED duration=${CP_DURATION}s truncated=$CP_TRUNCATED"
+		"PASS mode=$CP_MODE preset=$CP_PRESET scanned=$CP_SCANNED killed=$CP_KILLED freed_kb=$CP_FREED duration=${CP_DURATION}s truncated=$CP_TRUNCATED full=$CP_FULL cache=$CP_USE_CACHE"
 
 	PL_KILLED=$CP_KILLED
 	PL_FREED_KB=$CP_FREED
@@ -1373,7 +1557,9 @@ pc_write_backup() {
 		pc_emit '  "config": {'
 		pc_emit "    \"enabled\": $_wb_enabled,"
 		pc_emit "    \"mode\": \"$MODE\","
-		pc_emit "    \"custom_ms\": $CUSTOM_MS"
+		pc_emit "    \"custom_ms\": $CUSTOM_MS,"
+		pc_emit "    \"clean_preset\": \"$CLEAN_PRESET\","
+		pc_emit "    \"clean_target\": \"$CLEAN_TARGET\""
 		pc_emit '  },'
 		pc_emit '  "rules": ['
 		_wb_first=1
