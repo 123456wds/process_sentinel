@@ -130,7 +130,7 @@ spawn_sleeper() {
 echo "== 1. defaults and protected configuration =="
 	new_env
 	S=$(PCTL status)
-	has "version is 1.3.5" "$S" "version=1.3.5"
+	has "version is 1.3.6" "$S" "version=1.3.6"
 	has "default saver poll = 10s" "$S" "poll_interval=10"
 has "screen-off timer = 1800s" "$S" "off_interval=1800"
 has "screen-off pulse budget = 5s" "$S" "pulse_seconds=5"
@@ -144,7 +144,12 @@ has "default rules" "$S" "rules_active=5"
 	OUT=$(PCTL set mode balanced 2>&1); has "balanced interval = 5s" "$OUT" "poll_interval=5"
 	OUT=$(PCTL set mode custom 2>&1); has "custom mode accepted" "$OUT" "mode=custom"; has "custom default interval = 0.5s" "$OUT" "poll_interval=0.5"
 	OUT=$(PCTL set custom-ms 100 2>&1); has "custom minimum = every 0.1s" "$OUT" "poll_interval=0.1"; has "custom minimum persists" "$OUT" "custom_ms=100"
-	OUT=$(PCTL set custom-ms 1000 2>&1); has "custom maximum = every 1.0s" "$OUT" "poll_interval=1.0"
+	OUT=$(PCTL set custom-ms 1000 2>&1); has "custom 1.0s accepted" "$OUT" "poll_interval=1.0"
+	OUT=$(PCTL set custom-ms 900 2>&1); has "custom 0.9s accepted" "$OUT" "poll_interval=0.9"
+	OUT=$(PCTL set custom-ms 1500 2>&1); has "partial-second long interval rejected" "$OUT" "error=invalid-custom-ms"
+	OUT=$(PCTL set custom-ms 3723000 2>&1); has "custom 1h2m3s accepted" "$OUT" "poll_interval=3723.0"
+	OUT=$(PCTL set custom-ms 86399000 2>&1); has "custom 23:59:59 accepted" "$OUT" "poll_interval=86399.0"
+	OUT=$(PCTL set custom-ms 86400000 2>&1); has "custom 24h rejected" "$OUT" "error=invalid-custom-ms"
 	OUT=$(PCTL set custom-ms 99 2>&1); has "custom interval below range rejected" "$OUT" "error=invalid-custom-ms"
 	OUT=$(PCTL set custom-ms 250 2>&1); has "custom interval requires 0.1s steps" "$OUT" "error=invalid-custom-ms"
 	OUT=$(PCTL set custom-ms 1001 2>&1); has "custom interval above range rejected" "$OUT" "error=invalid-custom-ms"
@@ -312,7 +317,7 @@ echo "== 3e. incremental scan cache =="
 new_env
 mkfake 9801 "com.cachetest:a" 10901
 mkfake 9802 "com.cachetest:b" 10901
-SENTINEL_DATA="$SENTINEL_DATA" SENTINEL_PROC="$SENTINEL_PROC" SENTINEL_SDCARD_DIR="$SENTINEL_SDCARD_DIR" \
+SENTINEL_DATA="$SENTINEL_DATA" SENTINEL_PROC="$SENTINEL_PROC" SENTINEL_SDCARD_DIR="$SENTINEL_SDCARD_DIR" SENTINEL_LOG_ALL_PASSES=1 \
 mksh -c '
 	. "$1/bin/lib.sh"
 	pc_ensure_data
@@ -438,6 +443,79 @@ else
 fi
 OUT=$(PCTL full-clean 2>&1); RC=$?; has "full cleanup requires explicit targets" "$OUT" "error=argument-count"
 OUT=$(PCTL full-clean bad:token:x 2>&1); RC=$?; has "full cleanup rejects malformed targets" "$OUT" "error=invalid-target"
+
+echo "== 3i. respawn cooldown =="
+new_env
+PCTL rule-add exact com.cool.service 1 1 >/dev/null
+AUTO_COOL() {
+	SENTINEL_DATA="$SENTINEL_DATA" SENTINEL_PROC="$SENTINEL_PROC" \
+	SENTINEL_SDCARD_DIR="$SENTINEL_SDCARD_DIR" SENTINEL_BACKLIGHT="$SENTINEL_BACKLIGHT" \
+	SENTINEL_KILL_COOLDOWN_BASE=60 SENTINEL_KILL_COOLDOWN_MAX=600 SENTINEL_KILL_COOLDOWN_RESET=1800 \
+	SENTINEL_LOG_ALL_PASSES=1 \
+	mksh -c '
+		. "$1/bin/lib.sh"
+		pc_ensure_data
+		pc_load_state
+		pc_clean_pass auto all "" 1 1 0
+	' test "$ROOT"
+}
+spawn_sleeper; C1=$LAST_PID; mkfake "$C1" "com.cool.service" 10999
+AUTO_COOL
+if kill -0 "$C1" 2>/dev/null; then bad "first automatic kill missed cooldown target"; else ok "first automatic kill succeeds"; fi
+spawn_sleeper; C2=$LAST_PID; mkfake "$C2" "com.cool.service" 10999
+sleep 0.2
+AUTO_COOL
+if kill -0 "$C2" 2>/dev/null; then ok "same name respawn is skipped during cooldown"; else bad "cooldown did not suppress rapid respawn kill"; fi
+if [ -r "$SENTINEL_DATA/state/kill-cooldown.tsv" ] && grep -q '^com.cool.service	' "$SENTINEL_DATA/state/kill-cooldown.tsv"; then
+	ok "cooldown state is persisted by process name"
+else
+	bad "cooldown state was not persisted"
+fi
+OUT=$(PCTL clean-now 2>&1); has "manual cleanup bypasses cooldown" "$OUT" "killed=1"
+if kill -0 "$C2" 2>/dev/null; then bad "manual cleanup honored auto cooldown"; else ok "manual cleanup kills the respawned target"; fi
+
+echo "== 3j. PID range incremental scan =="
+new_env
+cat > "$WORK/range.mksh" <<'EOS'
+. "$ROOT/bin/lib.sh"
+pc_ensure_data
+pc_load_state
+mkfake() {
+	d="$SENTINEL_PROC/$1"
+	mkdir -p "$d"
+	printf '%s\0' "$2" > "$d/cmdline"
+	printf 'Name:\t%s\nUid:\t%s\t%s\t%s\t%s\n' "${2%%:*}" "$3" "$3" "$3" "$3" > "$d/status"
+	printf '1000 500 0 0 0 0 0 0 0 0\n' > "$d/statm"
+	printf '%s (%s) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 5 0 1 0 100 1000 500 0\n' "$1" "$2" > "$d/stat"
+}
+mkfake 9801 "com.range.one" 10999
+mkfake 9802 "com.range.two" 10999
+printf '0.00 0.00 0.00 1/1 9802\n' > "$SENTINEL_PROC/loadavg"
+pc_clean_pass auto all "" 1 1 0
+mkfake 9805 "com.range.new" 10999
+printf '0.00 0.00 0.00 1/1 9805\n' > "$SENTINEL_PROC/loadavg"
+pc_clean_pass auto all "" 1 1 0
+pc_clean_pass auto all "" 1 1 0
+EOS
+ROOT="$ROOT" SENTINEL_DATA="$SENTINEL_DATA" SENTINEL_PROC="$SENTINEL_PROC" \
+	SENTINEL_SDCARD_DIR="$SENTINEL_SDCARD_DIR" SENTINEL_BACKLIGHT="$SENTINEL_BACKLIGHT" \
+	SENTINEL_LOG_ALL_PASSES=1 mksh "$WORK/range.mksh"
+RLOG="$SENTINEL_DATA/logs/detail.log"
+if grep -qE 'PASS mode=all preset=rules scanned=2 .*full=1 cache=1' "$RLOG"; then
+	ok "PID range test starts with a full scan"
+else
+	bad "PID range test did not start full"
+fi
+if grep -qE 'PASS mode=all preset=rules scanned=1 .*full=0 cache=1 skipped=0' "$RLOG"; then
+	ok "new PIDs are scanned through the loadavg range"
+else
+	bad "PID range did not scan only the new PID window"
+fi
+if grep -qE 'PASS mode=all .*full=0 cache=1 skipped=1' "$RLOG"; then
+	ok "unchanged loadavg watermark skips the scan"
+else
+	bad "unchanged loadavg did not skip"
+fi
 
 echo "== 4. backup JSON, log export, rules clear, migration, rollover =="
 new_env

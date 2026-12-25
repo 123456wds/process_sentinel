@@ -176,7 +176,6 @@ run_auto_pass() {
 	# Caller is in screen-on mode. The lock is held only for the pass.
 	pc_lock_acquire || return 1
 	pc_load_state
-	pc_roll_day
 	pc_clean_pass auto all "" 1 1 0
 	pc_save_state
 	pc_lock_release
@@ -194,7 +193,6 @@ run_pulse_pass() {
 	_pulse_start=$(date +%s)
 	pc_lock_acquire || return 1
 	pc_load_state
-	pc_roll_day
 	pc_clean_pass pulse all "" 1 1 "$PC_PULSE_SECONDS"
 	pc_save_state
 	pc_lock_release

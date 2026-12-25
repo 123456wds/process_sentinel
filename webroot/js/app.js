@@ -7,7 +7,7 @@
 	var MOCK_KEY = 'process_sentinel_mock_v9';
 	var LABEL_CACHE_KEY = 'process_sentinel_labels_v1';
 	var THEME_KEY = 'process_sentinel_theme';
-	var MODULE_VERSION = '1.3.5';
+	var MODULE_VERSION = '1.3.6';
 	var POLL_SAVER = 10;
 	var POLL_BALANCED = 5;
 	var STATUS_REFRESH_MS = 1000;
@@ -80,6 +80,34 @@
 		var n = toNum(seconds, POLL_SAVER);
 		if (Math.abs(n - Math.round(n)) < 0.001) return String(Math.round(n));
 		return String(Math.round(n * 100) / 100).replace(/0+$/, '').replace(/\.$/, '');
+	}
+
+	function validCustomMs(ms) {
+		ms = toInt(ms, -1);
+		if (ms >= 100 && ms <= 900) return ms % 100 === 0;
+		if (ms >= 1000 && ms <= 86399000) return ms % 1000 === 0;
+		return false;
+	}
+
+	function fmtPollDuration(seconds) {
+		var n = toNum(seconds, 0);
+		if (n > 0 && n < 1) return fmtPollSeconds(n) + ' 秒';
+		var total = Math.max(0, Math.round(n));
+		var h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+		var parts = [];
+		if (h) parts.push(h + ' 小时');
+		if (m) parts.push(m + ' 分');
+		if (s) parts.push(s + ' 秒');
+		return parts.join(' ') || '0 秒';
+	}
+
+	function fmtPollClock(seconds) {
+		var n = toNum(seconds, 0);
+		if (n > 0 && n < 1) return fmtPollSeconds(n) + ' 秒';
+		var total = Math.max(0, Math.round(n));
+		var h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+		if (h > 0) return pad2(h) + ':' + pad2(m) + ':' + pad2(s);
+		return pad2(m) + ':' + pad2(s);
 	}
 
 	function pollRateFromMs(ms) {
@@ -204,7 +232,7 @@
 		'clear-failed': '清空规则失败，请检查数据目录权限',
 		'invalid-main': '主进程范围参数不正确',
 		'invalid-child': '子进程范围参数不正确',
-		'invalid-custom-ms': '自定义轮询间隔必须在 0.1 到 1.0 秒之间',
+		'invalid-custom-ms': '自定义轮询时长必须为 0.1–0.9 秒（100 毫秒步进），或 1 秒–23:59:59 的整秒间隔',
 		'reset-failed': '还原默认规则失败',
 		'data-init-failed': '无法创建模块数据目录',
 		'bridge-timeout': 'root 服务响应超时，请稍后重试',
@@ -754,7 +782,7 @@
 					addDetail(ts, 'config', 'MODE mode=' + val + ' interval=' + (val === 'custom' ? fmtPollSeconds(modeMs / 1000) : (val === 'balanced' ? POLL_BALANCED : POLL_SAVER)));
 				} else if (key === 'custom-ms') {
 					var cms = toInt(val, 0);
-					if (cms < 100 || cms > 1000 || cms % 100 !== 0) return err('invalid-custom-ms');
+					if (!validCustomMs(cms)) return err('invalid-custom-ms');
 					data.customMs = cms; data.mode = 'custom';
 					addDetail(ts, 'config', 'CUSTOM poll_ms=' + cms + ' mode=custom');
 				} else if (key === 'clean-preset') {
@@ -1010,6 +1038,7 @@
 		pendingCleanPreset: false,
 		pendingCleanTarget: false,
 		customDragging: false,
+		customFieldFocused: false,
 		customDeferred: null,
 		fetch: { status: false, apps: false, processes: false, full: false, rules: false, keep: false, logs: false, labels: false },
 		toastTimer: null,
@@ -1219,7 +1248,7 @@
 		var running = st.running === '1';
 		var mode = (st.mode === 'balanced' || st.mode === 'custom') ? st.mode : 'saver';
 		var customMs = toInt(st.custom_ms, 500);
-		if (customMs < 100 || customMs > 1000 || customMs % 100 !== 0) customMs = 500;
+		if (!validCustomMs(customMs)) customMs = 500;
 		var interval = toNum(st.poll_interval, mode === 'balanced' ? POLL_BALANCED : (mode === 'custom' ? customMs / 1000 : POLL_SAVER));
 		if (!(interval > 0)) interval = mode === 'balanced' ? POLL_BALANCED : (mode === 'custom' ? customMs / 1000 : POLL_SAVER);
 		var offInterval = toInt(st.off_interval, 1800);
@@ -1246,7 +1275,7 @@
 		var masterSub = '自动清理已暂停，手动清理仍可用';
 		if (enabled && running) {
 			masterSub = 'PID ' + (st.pid || '—') + ' · ' + (MODE_LABEL[mode] || mode) + ' · ' +
-				(mode === 'custom' ? '每 ' : '') + fmtPollSeconds(interval) + ' 秒轮询';
+				(mode === 'custom' ? '每 ' + fmtPollClock(interval) : fmtPollSeconds(interval) + ' 秒') + '轮询';
 		} else if (enabled) {
 			masterSub = '总开关已开启，等待看门狗启动';
 		}
@@ -1281,11 +1310,24 @@
 		setText('btnCleanNowLabel', cleanActionLabel(st));
 		var customPanel = $('#customPollPanel');
 		if (customPanel) customPanel.hidden = mode !== 'custom';
+		var customWhole = customMs >= 1000;
 		var customSlider = $('#customPollRange');
 		if (!S.customDragging) {
-			setText('customHint', '亮屏每 ' + fmtPollSeconds(customMs / 1000) + ' 秒');
-			if (customSlider) customSlider.value = String(Math.round(customMs / 100));
-			setText('customPollValue', '每 ' + fmtPollSeconds(customMs / 1000) + ' 秒 · 约每秒 ' + pollRateFromMs(customMs) + ' 次');
+			setText('customHint', '亮屏每 ' + fmtPollClock(customMs / 1000));
+			if (!customWhole && customSlider) customSlider.value = String(Math.round(customMs / 100));
+			if (!S.customFieldFocused) {
+				var ch = customWhole ? Math.floor(customMs / 3600000) : 0;
+				var cm = customWhole ? Math.floor((customMs % 3600000) / 60000) : 0;
+				var cs = customWhole ? Math.floor((customMs % 60000) / 1000) : 0;
+				if ($('#customHours')) $('#customHours').value = String(ch);
+				if ($('#customMinutes')) $('#customMinutes').value = String(cm);
+				if ($('#customSeconds')) $('#customSeconds').value = String(cs);
+			}
+			var subWrap = $('#customSubsecondWrap');
+			if (subWrap) subWrap.hidden = customWhole || (S.customFieldFocused && customFieldTotalMs() > 0);
+			setText('customPollValue', '每 ' + fmtPollDuration(customMs / 1000) +
+				(customWhole ? '' : ' · 约每秒 ' + pollRateFromMs(customMs) + ' 次'));
+			setText('customSubsecondValue', '每 ' + fmtPollSeconds(customMs / 1000) + ' 秒 · 约每秒 ' + pollRateFromMs(customMs) + ' 次');
 		}
 		var offMinutes = offInterval >= 60 ? Math.round(offInterval / 60) : offInterval;
 		var offUnit = offInterval >= 60 ? ' 分钟' : ' 秒';
@@ -2724,7 +2766,7 @@
 		var enabled = st.enabled === '1';
 		var running = st.running === '1';
 		var mode = MODE_LABEL[st.mode] || '深度省电';
-		var interval = fmtPollSeconds(toNum(st.poll_interval, POLL_SAVER));
+		var interval = st.mode === 'custom' ? fmtPollClock(toNum(st.poll_interval, POLL_SAVER)) : fmtPollSeconds(toNum(st.poll_interval, POLL_SAVER)) + ' 秒';
 		var active = toInt(st.rules_active, 0);
 		var total = toInt(st.rules_total, 0);
 		var appTotal = toInt(st.apps_selected, 0);
@@ -2743,7 +2785,7 @@
 		}
 		checks.push(enabled ? {
 			tone: 'ok', title: '自动清理已开启',
-			desc: mode + '模式 · 亮屏每 ' + interval + ' 秒轮询 · 当前阶段：' + (PHASE_LABEL[st.phase] || st.phase || '未知')
+			desc: mode + '模式 · 亮屏每 ' + interval + '轮询 · 当前阶段：' + (PHASE_LABEL[st.phase] || st.phase || '未知')
 		} : {
 			tone: 'warn', title: '自动清理已暂停',
 			desc: '在“清理中心”打开“自动清理”总开关后，看门狗才会轮询。'
@@ -2893,7 +2935,7 @@
 		var cfg = data.config;
 		if (['saver', 'balanced', 'custom'].indexOf(cfg.mode) < 0) throw importFailure('invalid-config');
 		var customMs = toInt(cfg.custom_ms, 500);
-		if (customMs < 100 || customMs > 1000 || customMs % 100 !== 0) throw importFailure('invalid-config');
+		if (!validCustomMs(customMs)) throw importFailure('invalid-config');
 		if (['normal', 'deep', 'rules'].indexOf(cfg.clean_preset) < 0) throw importFailure('invalid-config');
 		if (['child', 'both'].indexOf(cfg.clean_target) < 0) throw importFailure('invalid-config');
 		var rulesIn = data.rules === undefined ? [] : data.rules;
@@ -3737,14 +3779,43 @@
 	}
 
 	function updateCustomPollPreview(tenths) {
-		var value = Math.max(1, Math.min(10, toInt(tenths, 5)));
+		var value = Math.max(1, Math.min(9, toInt(tenths, 5)));
 		var ms = value * 100;
 		setText('customPollValue', '每 ' + fmtPollSeconds(ms / 1000) + ' 秒 · 约每秒 ' + pollRateFromMs(ms) + ' 次');
-		setText('customHint', '亮屏每 ' + fmtPollSeconds(ms / 1000) + ' 秒');
+		setText('customSubsecondValue', '每 ' + fmtPollSeconds(ms / 1000) + ' 秒 · 约每秒 ' + pollRateFromMs(ms) + ' 次');
+		setText('customHint', '亮屏每 ' + fmtPollClock(ms / 1000));
+	}
+
+	function customFieldValues() {
+		var hEl = $('#customHours'), mEl = $('#customMinutes'), sEl = $('#customSeconds');
+		var h = Math.max(0, Math.min(23, toInt(hEl ? hEl.value : 0, 0)));
+		var m = Math.max(0, Math.min(59, toInt(mEl ? mEl.value : 0, 0)));
+		var s = Math.max(0, Math.min(59, toInt(sEl ? sEl.value : 0, 0)));
+		if (hEl) hEl.value = String(h);
+		if (mEl) mEl.value = String(m);
+		if (sEl) sEl.value = String(s);
+		return { h: h, m: m, s: s, totalMs: (h * 3600 + m * 60 + s) * 1000 };
+	}
+
+	function customFieldTotalMs() {
+		var hEl = $('#customHours'), mEl = $('#customMinutes'), sEl = $('#customSeconds');
+		return (Math.max(0, Math.min(23, toInt(hEl ? hEl.value : 0, 0))) * 3600 +
+			Math.max(0, Math.min(59, toInt(mEl ? mEl.value : 0, 0))) * 60 +
+			Math.max(0, Math.min(59, toInt(sEl ? sEl.value : 0, 0)))) * 1000;
+	}
+
+	function applyCustomDurationFields() {
+		var totalMs = customFieldValues().totalMs;
+		if (totalMs > 0) {
+			setCustomPoll(totalMs);
+		} else {
+			var r = $('#customPollRange');
+			setCustomPoll((r ? toInt(r.value, 5) : 5) * 100);
+		}
 	}
 
 	function setCustomPoll(ms) {
-		ms = Math.max(100, Math.min(1000, Math.round(ms / 100) * 100));
+		if (!validCustomMs(ms)) return;
 		if (S.pendingMode) { S.customDeferred = ms; return; }
 		if (S.status && S.status.mode === 'custom' && toInt(S.status.custom_ms, 0) === ms) return;
 		S.pendingMode = true;
@@ -4139,6 +4210,22 @@
 				setCustomPoll(toInt(this.value, 5) * 100);
 			});
 		}
+		['customHours', 'customMinutes', 'customSeconds'].forEach(function (id) {
+			var el = document.getElementById(id);
+			if (!el) return;
+			el.addEventListener('focus', function () { S.customFieldFocused = true; });
+			el.addEventListener('input', function () {
+				var total = customFieldTotalMs();
+				var wrap = $('#customSubsecondWrap');
+				if (wrap) wrap.hidden = total > 0;
+				setText('customPollValue', '每 ' + fmtPollDuration(total / 1000));
+			});
+			el.addEventListener('change', applyCustomDurationFields);
+			el.addEventListener('blur', function () {
+				S.customFieldFocused = false;
+				applyCustomDurationFields();
+			});
+		});
 		$('#masterSwitch').addEventListener('change', function (e) { onMasterChange(e.target); });
 
 		$('#btnSelfcheck').addEventListener('click', openSelfcheck);

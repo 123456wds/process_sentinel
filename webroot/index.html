@@ -113,12 +113,32 @@
 					</div>
 					<div class="custom-poll" id="customPollPanel" hidden>
 						<div class="custom-poll-head">
-							<span>自定义轮询间隔</span>
+							<span>自定义轮询时长</span>
 							<strong id="customPollValue">每 0.5 秒</strong>
 						</div>
-						<input class="custom-poll-range" id="customPollRange" type="range" min="1" max="10" step="1" value="5" aria-label="自定义轮询间隔，从每秒 10 次到每秒 1 次">
-						<div class="custom-poll-scale"><span>每秒 10 次</span><span>每秒 1 次</span></div>
-						<p class="custom-poll-note">自定义轮询最低 0.1 秒一次，最高 1 秒一次。高速轮询会增加 CPU 使用和耗电。</p>
+						<div class="custom-duration-fields" role="group" aria-label="自定义轮询时长：时、分、秒">
+							<label class="custom-duration-field">
+								<input id="customHours" type="number" min="0" max="23" step="1" inputmode="numeric" value="0" aria-label="小时">
+								<span>时</span>
+							</label>
+							<label class="custom-duration-field">
+								<input id="customMinutes" type="number" min="0" max="59" step="1" inputmode="numeric" value="0" aria-label="分钟">
+								<span>分</span>
+							</label>
+							<label class="custom-duration-field">
+								<input id="customSeconds" type="number" min="0" max="59" step="1" inputmode="numeric" value="0" aria-label="秒">
+								<span>秒</span>
+							</label>
+						</div>
+						<div id="customSubsecondWrap">
+							<div class="custom-poll-head custom-subhead">
+								<span>亚秒微调</span>
+								<strong id="customSubsecondValue">每 0.5 秒</strong>
+							</div>
+							<input class="custom-poll-range" id="customPollRange" type="range" min="1" max="9" step="1" value="5" aria-label="亚秒轮询间隔，从每秒 10 次到每秒约 1.1 次">
+							<div class="custom-poll-scale"><span>每秒 10 次</span><span>每 0.9 秒</span></div>
+						</div>
+						<p class="custom-poll-note">时、分、秒全为 0 时使用亚秒微调（0.1–0.9 秒）；设置任一时/分/秒后按整秒轮询，最长 23 小时 59 分 59 秒。间隔越长，清理反应越慢，CPU 越低。</p>
 					</div>
 					<div class="control-foot">
 						<svg class="icon"><use href="#i-moon"></use></svg>
@@ -162,7 +182,7 @@
 						<svg class="icon"><use href="#i-alert"></use></svg>
 						<p><b>深度清理</b>会处理系统应用进程。受保护的系统关键组件仍会跳过，但系统组件仍可能重启或短暂异常。</p>
 					</div>
-					<p class="field-note">普通清理：只处理用户安装的应用。深度清理：还会处理未被保护的系统应用。按规则：使用进程规则与应用规则。</p>
+					<p class="field-note">普通清理：只处理用户安装的应用。深度清理：还会处理未被保护的系统应用。按规则：使用进程规则与应用规则。自动清理会对短时间内反复拉起的同一进程使用指数退避，避免“杀掉又重启”的循环；手动清理不受影响。</p>
 				</article>
 
 				<p class="footer-note">自动清理只使用保守模式；完全模式只能手动执行</p>

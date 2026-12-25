@@ -2,7 +2,7 @@
 # Process Sentinel shared library.
 # Target shell: Android mksh (/system/bin/sh). Do not replace with bash.
 
-PC_VERSION="1.3.5"
+PC_VERSION="1.3.6"
 PC_CONFIG_VERSION=3
 PC_POLL_SAVER="${SENTINEL_POLL_SAVER:-10}"
 PC_POLL_BALANCED="${SENTINEL_POLL_BALANCED:-5}"
@@ -10,8 +10,14 @@ PC_CUSTOM_DEFAULT_MS=500
 PC_OFF_INTERVAL="${SENTINEL_OFF_INTERVAL:-1800}"
 PC_PULSE_SECONDS="${SENTINEL_PULSE_SECONDS:-5}"
 PC_SCREEN_TICK="${SENTINEL_SCREEN_TICK:-30}"
-PC_SCAN_FULL_INTERVAL="${SENTINEL_SCAN_FULL_INTERVAL:-300}"
+PC_SCAN_FULL_INTERVAL="${SENTINEL_SCAN_FULL_INTERVAL:-1800}"
 PC_PKG_REFRESH_INTERVAL="${SENTINEL_PKG_REFRESH_INTERVAL:-600}"
+PC_SCAN_MAX_RANGE="${SENTINEL_SCAN_MAX_RANGE:-2048}"
+PC_KILL_COOLDOWN_BASE="${SENTINEL_KILL_COOLDOWN_BASE:-30}"
+PC_KILL_COOLDOWN_MAX="${SENTINEL_KILL_COOLDOWN_MAX:-600}"
+PC_KILL_COOLDOWN_RESET="${SENTINEL_KILL_COOLDOWN_RESET:-1800}"
+PC_IDLE_LOG_INTERVAL="${SENTINEL_IDLE_LOG_INTERVAL:-60}"
+PC_IDLE_LOG_LAST=0
 PC_LOG_MAX_BYTES=524288
 PC_LOG_KEEP_LINES=2000
 
@@ -24,6 +30,7 @@ PC_CONFIG="$PC_DATA_DIR/config.conf"
 PC_RULES="$PC_DATA_DIR/rules.tsv"
 PC_APPS="$PC_DATA_DIR/apps.tsv"
 PC_KEEP="$PC_DATA_DIR/keep.tsv"
+PC_KILL_COOLDOWN="$PC_DATA_DIR/state/kill-cooldown.tsv"
 PC_STATE="$PC_DATA_DIR/state/state.conf"
 PC_PID="$PC_DATA_DIR/state/watchdog.pid"
 PC_WATCHER_PID="$PC_DATA_DIR/state/watcher.pid"
@@ -180,10 +187,10 @@ pc_now_cs() {
 	return 0
 }
 
-# Linux exposes the most recently created PID as the last field of
-# /proc/loadavg. When it has not changed since the previous automatic pass,
-# no new process can have appeared, so the whole /proc scan can be skipped.
-# A periodic full scan still handles PID reuse, renames and exec changes.
+# Linux exposes the most recently created task ID as the last field of
+# /proc/loadavg. The automatic scanner uses it as a monotonically increasing
+# watermark and scans only the new ID range. A periodic full scan still
+# handles PID reuse, renames/exec and namespace rollback.
 pc_read_last_created_pid() {
 	LAST_CREATED_PID=""
 	[ -r "$PC_PROC_ROOT/loadavg" ] || return 1
@@ -231,10 +238,17 @@ pc_valid_mode() {
 pc_valid_custom_ms() {
 	_pv_custom=${1:-}
 	pc_is_uint "$_pv_custom" || return 1
-	[ "$_pv_custom" -ge 100 ] || return 1
-	[ "$_pv_custom" -le 1000 ] || return 1
-	[ $(( _pv_custom % 100 )) -eq 0 ] || return 1
-	return 0
+	# Sub-second mode: 0.1–0.9 s in 100 ms steps. Custom durations from one
+	# second up are whole seconds entered as H/M/S in the UI, up to 23:59:59.
+	if [ "$_pv_custom" -ge 100 ] && [ "$_pv_custom" -le 900 ]; then
+		[ $(( _pv_custom % 100 )) -eq 0 ] || return 1
+		return 0
+	fi
+	if [ "$_pv_custom" -ge 1000 ] && [ "$_pv_custom" -le 86399000 ]; then
+		[ $(( _pv_custom % 1000 )) -eq 0 ] || return 1
+		return 0
+	fi
+	return 1
 }
 
 pc_valid_pkg() {
@@ -481,6 +495,9 @@ pc_load_state() {
 }
 
 pc_save_state() {
+	# The state file is a small derived runtime snapshot, not user configuration.
+	# A builtin print keeps the hot path free of cat/chmod/mv child processes;
+	# config/rules/apps/keep still use the atomic helper.
 	pc_emit "STARTED=$S_STARTED
 SCREEN=$S_SCREEN
 PHASE=$S_PHASE
@@ -496,11 +513,18 @@ RELOADS=$S_RELOADS
 LAST_RELOAD_AT=$S_LAST_RELOAD_AT
 LAST_RELOAD_OLD=$S_LAST_RELOAD_OLD
 LAST_RELOAD_NEW=$S_LAST_RELOAD_NEW
-LAST_RELOAD_RESIDUE=$S_LAST_RELOAD_RESIDUE" | pc_atomic_write "$PC_STATE"
+LAST_RELOAD_RESIDUE=$S_LAST_RELOAD_RESIDUE" > "$PC_STATE"
 }
 
 pc_roll_day() {
-	_rd_today=$(date +%Y-%m-%d)
+	# An optional human timestamp lets the watchdog reuse the date(1) call that
+	# pc_clean_pass already made for its log/heartbeat, avoiding one fork per
+	# poll (noticeable in custom sub-second polling).
+	if [ -n "${1:-}" ]; then
+		_rd_today=${1%% *}
+	else
+		_rd_today=$(date +%Y-%m-%d)
+	fi
 	if [ "$S_TODAY" != "$_rd_today" ]; then
 		S_TODAY=$_rd_today
 		S_TODAY_KILLS=0
@@ -727,16 +751,9 @@ pc_discover_backlight() {
 # Returns 0 when the screen is interactive, 1 when asleep. Unknown is treated
 # as awake so a working autostart never turns into a permanent sleep.
 pc_screen_on() {
-	# The property is authoritative. Once it proves unavailable, remember the
-	# readable backlight node as the cheap fallback for this process; that avoids
-	# spawning the heavyweight dumpsys on every poll.
-	if [ "${PC_SCREEN_SOURCE:-}" != "backlight" ]; then
-		_sc_prop=$(getprop debug.tracing.screen_state 2>/dev/null)
-		case "$_sc_prop" in
-			2|3) return 0 ;;
-			0|1) return 1 ;;
-		esac
-	fi
+	# The brightness node is the cheap path: one builtin read, no child process.
+	# The previous implementation forked getprop every screen tick (5 s) on
+	# almost every phone, and also invalidated the loadavg gate.
 	if [ -n "$PC_BACKLIGHT" ] && [ -r "$PC_BACKLIGHT" ]; then
 		IFS= read -r _sc_level < "$PC_BACKLIGHT" 2>/dev/null
 		case "$_sc_level" in
@@ -750,6 +767,13 @@ pc_screen_on() {
 				;;
 		esac
 	fi
+	# Some devices do not expose a readable brightness node (or it is not
+	# numeric). Fall back to the system property, then dumpsys.
+	_sc_prop=$(getprop debug.tracing.screen_state 2>/dev/null)
+	case "$_sc_prop" in
+		2|3) return 0 ;;
+		0|1) return 1 ;;
+	esac
 	_sc_dump=$(dumpsys power 2>/dev/null)
 	case "$_sc_dump" in
 		*mWakefulness=Awake*|*mInteractive=true*|*mScreenOn=true*) return 0 ;;
@@ -1190,8 +1214,217 @@ pc_match_app() {
 # One bounded cleaning pass.
 # pc_clean_pass <source> <mode:all|apps|app> <target> <main> <child> <budget_s>
 # Updates S_* counters and PL_* results. Caller must hold the lock and must
+# ---------------------------------------------------------------------------
+# Per-process-name respawn guard
+# ---------------------------------------------------------------------------
+
+pc_cooldown_enabled() {
+	pc_is_uint "${PC_KILL_COOLDOWN_BASE:-}" || return 1
+	[ "$PC_KILL_COOLDOWN_BASE" -gt 0 ]
+}
+
+pc_cooldown_load() {
+	set -A KC_NAMES --
+	set -A KC_LAST --
+	set -A KC_COUNT --
+	KC_DIRTY=0
+	[ -r "$PC_KILL_COOLDOWN" ] || return 0
+	_kcl_reset=0
+	for _kcl_file in "$PC_CONFIG" "$PC_RULES" "$PC_APPS" "$PC_KEEP"; do
+		[ -e "$_kcl_file" ] || continue
+		if [ "$PC_KILL_COOLDOWN" -ot "$_kcl_file" ]; then
+			_kcl_reset=1
+		fi
+	done
+	if [ "$_kcl_reset" = "1" ]; then
+		KC_DIRTY=1
+		return 0
+	fi
+	while IFS='	' read -r _kcl_name _kcl_last _kcl_count || [ -n "$_kcl_name" ]; do
+		[ -n "$_kcl_name" ] || continue
+		pc_is_uint "$_kcl_last" || continue
+		pc_is_uint "$_kcl_count" || continue
+		KC_NAMES[${#KC_NAMES[@]}]="$_kcl_name"
+		KC_LAST[${#KC_LAST[@]}]="$_kcl_last"
+		KC_COUNT[${#KC_COUNT[@]}]="$_kcl_count"
+	done < "$PC_KILL_COOLDOWN"
+	return 0
+}
+
+pc_cooldown_allowed() {
+	pc_cooldown_enabled || return 0
+	_kca_name=${1:-}
+	_kca_now=${2:-}
+	if ! pc_is_uint "$_kca_now"; then
+		pc_now_cs
+		_kca_now=$NOW_CS
+	fi
+	_kca_i=0
+	while [ "$_kca_i" -lt "${#KC_NAMES[@]}" ]; do
+		if [ "${KC_NAMES[$_kca_i]:-}" = "$_kca_name" ]; then
+			_kca_last=${KC_LAST[$_kca_i]:-0}
+			_kca_cnt=${KC_COUNT[$_kca_i]:-0}
+			# Several instances with the same name in one pass should all be
+			# allowed; the first kill marks the name with CP_START.
+			[ "$_kca_last" = "$_kca_now" ] && return 0
+			_kca_elapsed=$(( _kca_now - _kca_last ))
+			[ "$_kca_elapsed" -lt 0 ] && return 0
+			if [ "$_kca_elapsed" -gt $(( PC_KILL_COOLDOWN_RESET * 100 )) ]; then
+				return 0
+			fi
+			_kca_cd=$(( PC_KILL_COOLDOWN_BASE * 100 ))
+			_kca_j=$_kca_cnt
+			while [ "$_kca_j" -gt 1 ] && [ "$_kca_cd" -lt $(( PC_KILL_COOLDOWN_MAX * 100 )) ]; do
+				_kca_cd=$(( _kca_cd * 2 ))
+				_kca_j=$(( _kca_j - 1 ))
+			done
+			[ "$_kca_cd" -gt $(( PC_KILL_COOLDOWN_MAX * 100 )) ] && _kca_cd=$(( PC_KILL_COOLDOWN_MAX * 100 ))
+			if [ "$_kca_elapsed" -lt "$_kca_cd" ]; then
+				return 1
+			fi
+			return 0
+		fi
+		_kca_i=$(( _kca_i + 1 ))
+	done
+	return 0
+}
+
+pc_cooldown_mark() {
+	pc_cooldown_enabled || return 0
+	_kcm_name=${1:-}
+	_kcm_now=${2:-}
+	if ! pc_is_uint "$_kcm_now"; then
+		pc_now_cs
+		_kcm_now=$NOW_CS
+	fi
+	_kcm_i=0
+	while [ "$_kcm_i" -lt "${#KC_NAMES[@]}" ]; do
+		if [ "${KC_NAMES[$_kcm_i]:-}" = "$_kcm_name" ]; then
+			_kcm_last=${KC_LAST[$_kcm_i]:-0}
+			[ "$_kcm_last" = "$_kcm_now" ] && return 0
+			_kcm_cnt=${KC_COUNT[$_kcm_i]:-0}
+			_kcm_elapsed=$(( _kcm_now - _kcm_last ))
+			if [ "$_kcm_elapsed" -lt 0 ] || [ "$_kcm_elapsed" -gt $(( PC_KILL_COOLDOWN_RESET * 100 )) ]; then
+				_kcm_cnt=0
+			fi
+			KC_LAST[$_kcm_i]=$_kcm_now
+			KC_COUNT[$_kcm_i]=$(( _kcm_cnt + 1 ))
+			KC_DIRTY=1
+			return 0
+		fi
+		_kcm_i=$(( _kcm_i + 1 ))
+	done
+	KC_NAMES[${#KC_NAMES[@]}]="$_kcm_name"
+	KC_LAST[${#KC_LAST[@]}]=$_kcm_now
+	KC_COUNT[${#KC_COUNT[@]}]=1
+	KC_DIRTY=1
+	return 0
+}
+
+pc_cooldown_save() {
+	pc_cooldown_enabled || return 0
+	[ "${KC_DIRTY:-0}" = "1" ] || return 0
+	_kcs_now=${1:-}
+	if ! pc_is_uint "$_kcs_now"; then
+		pc_now_cs
+		_kcs_now=$NOW_CS
+	fi
+	{
+		_kcs_i=0
+		while [ "$_kcs_i" -lt "${#KC_NAMES[@]}" ]; do
+			_kcs_name=${KC_NAMES[$_kcs_i]:-}
+			_kcs_last=${KC_LAST[$_kcs_i]:-0}
+			_kcs_cnt=${KC_COUNT[$_kcs_i]:-0}
+			_kcs_i=$(( _kcs_i + 1 ))
+			[ -n "$_kcs_name" ] || continue
+			pc_is_uint "$_kcs_last" || continue
+			pc_is_uint "$_kcs_cnt" || continue
+			[ "$_kcs_cnt" -gt 0 ] || continue
+			pc_valid_rule_name "$_kcs_name" || continue
+			_kcs_age=$(( _kcs_now - _kcs_last ))
+			[ "$_kcs_age" -gt $(( PC_KILL_COOLDOWN_RESET * 100 )) ] && continue
+			pc_emit "$_kcs_name	$_kcs_last	$_kcs_cnt"
+		done
+	} | pc_atomic_write "$PC_KILL_COOLDOWN" || return 1
+	KC_DIRTY=0
+	return 0
+}
+
 # call pc_roll_day + pc_save_state around it.
 # ---------------------------------------------------------------------------
+
+pc_clean_try_pid() {
+	_cp_pid=${1:-}
+	pc_proc_name "$_cp_pid" || return 0
+	[ "$PI_PROTECTED" = "0" ] || return 0
+	CP_MATCH=""
+	case "$CP_MODE" in
+		all)
+			if [ "$CP_PRESET" != "rules" ]; then
+				_cp_scope_ok=1
+				if [ "$PI_IS_MAIN" = "1" ] && [ "$CLEAN_TARGET" != "both" ]; then
+					_cp_scope_ok=0
+				fi
+				if [ "$_cp_scope_ok" = "1" ] && pc_match_pkg_level "$CP_PRESET"; then
+					CP_MATCH="$CP_PRESET:$PI_BASE"
+				fi
+			elif pc_match_rule; then
+				CP_MATCH=$PM_MATCH
+			elif pc_match_app; then
+				CP_MATCH=$PM_MATCH
+			fi
+			;;
+		apps)
+			if pc_match_app; then CP_MATCH=$PM_MATCH; fi
+			;;
+		app)
+			if [ "$PI_BASE" = "$CP_TARGET" ]; then
+				if [ "$PI_IS_MAIN" = "1" ] && [ "$CP_WANT_MAIN" = "1" ]; then
+					CP_MATCH="app:$CP_TARGET"
+				elif [ "$PI_IS_MAIN" = "0" ] && [ "$CP_WANT_CHILD" = "1" ]; then
+					CP_MATCH="app:$CP_TARGET"
+				fi
+			fi
+			;;
+	esac
+	[ -n "$CP_MATCH" ] || return 0
+	if [ "$CP_MODE" = "all" ] && [ "$CP_PRESET" != "rules" ] && pc_keep_contains; then
+		return 0
+	fi
+	# UID 0 is protected. Reading status is deferred until a process actually
+	# matched, avoiding hundreds of needless status reads. Registered test
+	# processes are the one explicit exception (PID, name and /proc start time
+	# must all match the registry).
+	pc_proc_read_uid "$_cp_pid" || return 0
+	if [ "$PI_UID" = "0" ] && ! pc_test_proc_is_registered "$_cp_pid" "$PI_NAME"; then
+		return 0
+	fi
+	# Automatic passes remember a recently killed process name and back off
+	# exponentially if that name is recreated immediately. This prevents a
+	# persistent service (for example com.tencent.soter.soterserver) from
+	# becoming a kill/respawn loop that burns CPU far more than the cleanup
+	# itself. Manual commands source=manual do not load or honor this guard.
+	if [ "$CP_COOLDOWN_ON" = "1" ] && ! pc_cooldown_allowed "$PI_NAME" "$CP_START_CS"; then
+		CP_THROTTLED=$(( CP_THROTTLED + 1 ))
+		return 0
+	fi
+	pc_proc_rss_kb "$_cp_pid"
+	_cp_rss=$PI_RSS_KB
+	if kill -9 "$_cp_pid" 2>/dev/null; then
+		CP_KILLED=$(( CP_KILLED + 1 ))
+		CP_FREED=$(( CP_FREED + _cp_rss ))
+		if [ "$CP_COOLDOWN_ON" = "1" ]; then
+			pc_cooldown_mark "$PI_NAME" "$CP_START_CS"
+		fi
+		pc_log_detail "$CP_STAMP" "$CP_SOURCE" \
+			"KILL pid=$_cp_pid uid=$PI_UID name=$PI_NAME match=$CP_MATCH freed_kb=$_cp_rss"
+		pc_log_cleaned "$CP_STAMP" "$_cp_pid" "$PI_UID" "$PI_NAME" "$_cp_rss" "$CP_MATCH" "$CP_SOURCE"
+	else
+		pc_log_detail "$CP_STAMP" "$CP_SOURCE" \
+			"GONE pid=$_cp_pid name=$PI_NAME match=$CP_MATCH (already exited)"
+	fi
+	return 0
+}
 
 pc_clean_pass() {
 	CP_SOURCE=${1:-manual}
@@ -1200,10 +1433,13 @@ pc_clean_pass() {
 	CP_WANT_MAIN=${4:-1}
 	CP_WANT_CHILD=${5:-1}
 	CP_BUDGET=${6:-0}
-	CP_START=$(date +%s)
+	# One date(1) child gives both epoch and the human timestamp; the pass end
+	# is derived from /proc/uptime, saving two forks on every automatic pass.
+	_cp_date=$(date '+%s %Y-%m-%d %H:%M:%S')
+	CP_START=${_cp_date%% *}
+	CP_STAMP=${_cp_date#* }
 	pc_now_cs
 	CP_START_CS=$NOW_CS
-	CP_STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 	CP_DEADLINE=0
 	CP_CLOCK=epoch
 	if pc_is_uint "$CP_BUDGET" && [ "$CP_BUDGET" -gt 0 ]; then
@@ -1219,7 +1455,18 @@ pc_clean_pass() {
 	CP_FREED=0
 	CP_SCANNED=0
 	CP_TRUNCATED=0
+	CP_THROTTLED=0
+	CP_COOLDOWN_ON=0
 	pc_load_config
+	pc_roll_day "$CP_STAMP"
+	if pc_cooldown_enabled; then
+		case "$CP_SOURCE" in
+			auto|pulse)
+				pc_cooldown_load
+				CP_COOLDOWN_ON=1
+				;;
+		esac
+	fi
 
 	# Automatic passes keep a persistent PID cache: process names rarely
 	# change, so only new PIDs need a cmdline read. A full pass still runs at
@@ -1285,110 +1532,111 @@ pc_clean_pass() {
 			;;
 	esac
 	if [ "$_cp_force_full" = "1" ]; then CP_FULL=1; fi
+	CP_SKIPPED=0
+	CP_RANGE_SCAN=0
+	CP_RANGE_START=0
+	CP_RANGE_END=0
+	CP_LISTS_LOADED=0
+	CP_LAST_PID_OK=0
+	_cp_last_pid=0
+	if [ "$CP_USE_CACHE" = "1" ] && pc_read_last_created_pid; then
+		CP_LAST_PID_OK=1
+		_cp_last_pid=$LAST_CREATED_PID
+	fi
+	if [ "$CP_USE_CACHE" = "1" ]; then
+		if [ "$CP_FULL" != "1" ] && [ "$CP_LAST_PID_OK" = "1" ] && [ -n "${PC_SCAN_LAST_CREATED_PID:-}" ]; then
+			if [ "$_cp_last_pid" -lt "$PC_SCAN_LAST_CREATED_PID" ]; then
+				CP_FULL=1
+			else
+				_cp_gap=$(( _cp_last_pid - PC_SCAN_LAST_CREATED_PID ))
+				if [ "$_cp_gap" -eq 0 ]; then
+					CP_SKIPPED=1
+				elif [ "$_cp_gap" -le "$PC_SCAN_MAX_RANGE" ]; then
+					# Scan only the newly allocated PID range instead of walking
+					# every /proc entry. Threads that have no /proc directory are
+					# skipped by the cheap existence test below.
+					CP_RANGE_SCAN=1
+					CP_RANGE_START=$(( PC_SCAN_LAST_CREATED_PID + 1 ))
+					CP_RANGE_END=$_cp_last_pid
+				else
+					CP_FULL=1
+				fi
+			fi
+		fi
+		if [ "$CP_LAST_PID_OK" = "1" ]; then
+			PC_SCAN_LAST_CREATED_PID=$_cp_last_pid
+		fi
+		if [ "$CP_FULL" = "1" ]; then
+			set -A PC_SCAN_SEEN --
+			rm -f "$PC_SCAN_DIRTY" 2>/dev/null
+			PC_SCAN_HAS_FULL=1
+			if [ -n "${SECONDS+x}" ]; then PC_SCAN_LAST_FULL=$SECONDS; fi
+		fi
+	fi
 	PC_LAST_PRESET=$CP_PRESET
 	if [ "$CP_PRESET" != "rules" ]; then PC_LAST_TARGET=$CLEAN_TARGET; fi
-	if [ "$CP_USE_CACHE" = "1" ] && [ "$CP_FULL" = "1" ]; then
-		set -A PC_SCAN_SEEN --
-		rm -f "$PC_SCAN_DIRTY" 2>/dev/null
-		PC_SCAN_HAS_FULL=1
-		if [ -n "${SECONDS+x}" ]; then PC_SCAN_LAST_FULL=$SECONDS; fi
-	fi
-	CP_SKIPPED=0
-	_cp_lastpid_ok=0
-	if [ "$CP_USE_CACHE" = "1" ] && pc_read_last_created_pid; then
-		_cp_lastpid_ok=1
-		if [ "$CP_FULL" != "1" ] && [ "${PC_SCAN_LAST_CREATED_PID:-}" = "$LAST_CREATED_PID" ]; then
-			CP_SKIPPED=1
-		fi
-		PC_SCAN_LAST_CREATED_PID=$LAST_CREATED_PID
-	fi
-	if [ "$CP_SKIPPED" != "1" ]; then
-		pc_load_rule_lists
-		pc_load_app_lists
-		pc_load_keep_list
+
+	if [ "$CP_SKIPPED" != "1" ] && [ "$CP_RANGE_SCAN" = "1" ]; then
+		_cp_i=$CP_RANGE_START
+		while [ "$_cp_i" -le "$CP_RANGE_END" ]; do
+			_cp_pid=$_cp_i
+			_cp_i=$(( _cp_i + 1 ))
+			[ -d "$PC_PROC_ROOT/$_cp_pid" ] || continue
+			if [ "$CP_DEADLINE" -gt 0 ] && [ $(( CP_SCANNED % 8 )) -eq 0 ]; then
+				if [ "$CP_CLOCK" = "seconds" ]; then
+					_cp_now=$SECONDS
+				else
+					_cp_now=$(date +%s)
+				fi
+				if [ "$_cp_now" -ge "$CP_DEADLINE" ]; then
+					CP_TRUNCATED=1
+					break
+				fi
+			fi
+			CP_SCANNED=$(( CP_SCANNED + 1 ))
+			if [ "$CP_USE_CACHE" = "1" ]; then PC_SCAN_SEEN[$_cp_pid]=1; fi
+			if [ "$CP_LISTS_LOADED" != "1" ]; then
+				pc_load_rule_lists
+				pc_load_app_lists
+				pc_load_keep_list
+				CP_LISTS_LOADED=1
+			fi
+			pc_clean_try_pid "$_cp_pid"
+		done
+	elif [ "$CP_SKIPPED" != "1" ]; then
+		for _cp_path in "$PC_PROC_ROOT"/[0-9]*; do
+			[ -d "$_cp_path" ] || continue
+			_cp_pid=${_cp_path##*/}
+			pc_is_uint "$_cp_pid" || continue
+			if [ "$CP_USE_CACHE" = "1" ] && [ "$CP_FULL" != "1" ] && [ "${PC_SCAN_SEEN[$_cp_pid]:-0}" = "1" ]; then
+				continue
+			fi
+			if [ "$CP_DEADLINE" -gt 0 ] && [ $(( CP_SCANNED % 8 )) -eq 0 ]; then
+				if [ "$CP_CLOCK" = "seconds" ]; then
+					_cp_now=$SECONDS
+				else
+					_cp_now=$(date +%s)
+				fi
+				if [ "$_cp_now" -ge "$CP_DEADLINE" ]; then
+					CP_TRUNCATED=1
+					break
+				fi
+			fi
+			CP_SCANNED=$(( CP_SCANNED + 1 ))
+			if [ "$CP_USE_CACHE" = "1" ]; then PC_SCAN_SEEN[$_cp_pid]=1; fi
+			if [ "$CP_LISTS_LOADED" != "1" ]; then
+				pc_load_rule_lists
+				pc_load_app_lists
+				pc_load_keep_list
+				CP_LISTS_LOADED=1
+			fi
+			pc_clean_try_pid "$_cp_pid"
+		done
 	fi
 
-	if [ "$CP_SKIPPED" != "1" ]; then
-	for _cp_path in "$PC_PROC_ROOT"/[0-9]*; do
-		[ -d "$_cp_path" ] || continue
-		_cp_pid=${_cp_path##*/}
-		pc_is_uint "$_cp_pid" || continue
-		if [ "$CP_USE_CACHE" = "1" ] && [ "$CP_FULL" != "1" ] && [ "${PC_SCAN_SEEN[$_cp_pid]:-0}" = "1" ]; then
-			continue
-		fi
-		if [ "$CP_DEADLINE" -gt 0 ] && [ $(( CP_SCANNED % 8 )) -eq 0 ]; then
-			if [ "$CP_CLOCK" = "seconds" ]; then
-				_cp_now=$SECONDS
-			else
-				_cp_now=$(date +%s)
-			fi
-			if [ "$_cp_now" -ge "$CP_DEADLINE" ]; then
-				CP_TRUNCATED=1
-				break
-			fi
-		fi
-		CP_SCANNED=$(( CP_SCANNED + 1 ))
-		if [ "$CP_USE_CACHE" = "1" ]; then PC_SCAN_SEEN[$_cp_pid]=1; fi
-		pc_proc_name "$_cp_pid" || continue
-		[ "$PI_PROTECTED" = "0" ] || continue
-		CP_MATCH=""
-		case "$CP_MODE" in
-			all)
-				if [ "$CP_PRESET" != "rules" ]; then
-					_cp_scope_ok=1
-					if [ "$PI_IS_MAIN" = "1" ] && [ "$CLEAN_TARGET" != "both" ]; then
-						_cp_scope_ok=0
-					fi
-					if [ "$_cp_scope_ok" = "1" ] && pc_match_pkg_level "$CP_PRESET"; then
-						CP_MATCH="$CP_PRESET:$PI_BASE"
-					fi
-				elif pc_match_rule; then
-					CP_MATCH=$PM_MATCH
-				elif pc_match_app; then
-					CP_MATCH=$PM_MATCH
-				fi
-				;;
-			apps)
-				if pc_match_app; then CP_MATCH=$PM_MATCH; fi
-				;;
-			app)
-				if [ "$PI_BASE" = "$CP_TARGET" ]; then
-					if [ "$PI_IS_MAIN" = "1" ] && [ "$CP_WANT_MAIN" = "1" ]; then
-						CP_MATCH="app:$CP_TARGET"
-					elif [ "$PI_IS_MAIN" = "0" ] && [ "$CP_WANT_CHILD" = "1" ]; then
-						CP_MATCH="app:$CP_TARGET"
-					fi
-				fi
-				;;
-		esac
-		[ -n "$CP_MATCH" ] || continue
-		if [ "$CP_MODE" = "all" ] && [ "$CP_PRESET" != "rules" ] && pc_keep_contains; then
-			continue
-		fi
-		# UID 0 is protected. Reading status is deferred until a process
-		# actually matched, which avoids hundreds of needless status reads.
-		# Registered test processes are the one explicit exception (PID, name
-		# and /proc start time must all match the registry).
-		pc_proc_read_uid "$_cp_pid" || continue
-		if [ "$PI_UID" = "0" ] && ! pc_test_proc_is_registered "$_cp_pid" "$PI_NAME"; then
-			continue
-		fi
-		pc_proc_rss_kb "$_cp_pid"
-		_cp_rss=$PI_RSS_KB
-		if kill -9 "$_cp_pid" 2>/dev/null; then
-			CP_KILLED=$(( CP_KILLED + 1 ))
-			CP_FREED=$(( CP_FREED + _cp_rss ))
-			pc_log_detail "$CP_STAMP" "$CP_SOURCE" \
-				"KILL pid=$_cp_pid uid=$PI_UID name=$PI_NAME match=$CP_MATCH freed_kb=$_cp_rss"
-			pc_log_cleaned "$CP_STAMP" "$_cp_pid" "$PI_UID" "$PI_NAME" "$_cp_rss" "$CP_MATCH" "$CP_SOURCE"
-		else
-			pc_log_detail "$CP_STAMP" "$CP_SOURCE" \
-				"GONE pid=$_cp_pid name=$PI_NAME match=$CP_MATCH (already exited)"
-		fi
-	done
-	fi
-
-	CP_END=$(date +%s)
+	pc_now_cs
+	CP_END=$(( CP_START + (NOW_CS - CP_START_CS) / 100 ))
+	[ "$CP_END" -lt "$CP_START" ] && CP_END=$CP_START
 	CP_DURATION=$(( CP_END - CP_START ))
 	S_LAST_POLL=$CP_START
 	if [ "$CP_KILLED" -gt 0 ] || [ "$CP_MODE" != "all" ] || [ "$CP_SOURCE" != "auto" ]; then
@@ -1409,8 +1657,23 @@ pc_clean_pass() {
 		pc_log_detail "$CP_STAMP" "GUARD" \
 			"budget ${CP_BUDGET}s reached after $CP_SCANNED processes; remaining work skipped"
 	fi
-	pc_log_detail "$CP_STAMP" "$CP_SOURCE" \
-		"PASS mode=$CP_MODE preset=$CP_PRESET scanned=$CP_SCANNED killed=$CP_KILLED freed_kb=$CP_FREED duration=${CP_DURATION}s truncated=$CP_TRUNCATED full=$CP_FULL cache=$CP_USE_CACHE skipped=$CP_SKIPPED"
+	# Idle automatic passes are heartbeats, not real cleanup work. Logging every
+	# custom-mode pass (up to 10/s) made the log I/O itself a CPU hotspot, so
+	# keep one heartbeat per interval; kills/full scans/truncation log at once.
+	_cp_write_pass=1
+	if [ "$CP_SOURCE" = "auto" ] && [ "$CP_KILLED" -le 0 ] && [ "$CP_FULL" != "1" ] && [ "$CP_TRUNCATED" != "1" ] && [ "${SENTINEL_LOG_ALL_PASSES:-0}" != "1" ]; then
+		if [ "${PC_IDLE_LOG_LAST:-0}" -gt 0 ] && [ $(( CP_START - PC_IDLE_LOG_LAST )) -lt "$PC_IDLE_LOG_INTERVAL" ]; then
+			_cp_write_pass=0
+		fi
+	fi
+	if [ "$_cp_write_pass" = "1" ]; then
+		pc_log_detail "$CP_STAMP" "$CP_SOURCE" \
+			"PASS mode=$CP_MODE preset=$CP_PRESET scanned=$CP_SCANNED killed=$CP_KILLED freed_kb=$CP_FREED duration=${CP_DURATION}s truncated=$CP_TRUNCATED full=$CP_FULL cache=$CP_USE_CACHE skipped=$CP_SKIPPED throttled=$CP_THROTTLED"
+		PC_IDLE_LOG_LAST=$CP_START
+	fi
+	if [ "$CP_COOLDOWN_ON" = "1" ]; then
+		pc_cooldown_save "$CP_START_CS"
+	fi
 
 	PL_KILLED=$CP_KILLED
 	PL_FREED_KB=$CP_FREED
@@ -1427,6 +1690,9 @@ pc_clean_pass() {
 	AL_MAIN=""
 	AL_CHILD=""
 	set -A KP_NAMES --
+	set -A KC_NAMES --
+	set -A KC_LAST --
+	set -A KC_COUNT --
 	return 0
 }
 
