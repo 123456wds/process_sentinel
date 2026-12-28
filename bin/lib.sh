@@ -2,7 +2,7 @@
 # Process Sentinel shared library.
 # Target shell: Android mksh (/system/bin/sh). Do not replace with bash.
 
-PC_VERSION="1.3.6"
+PC_VERSION="1.3.7"
 PC_CONFIG_VERSION=3
 PC_POLL_SAVER="${SENTINEL_POLL_SAVER:-10}"
 PC_POLL_BALANCED="${SENTINEL_POLL_BALANCED:-5}"
@@ -1044,6 +1044,31 @@ pc_proc_name() {
 	return 0
 }
 
+# Some native/vendor processes clear argv after startup, leaving cmdline empty
+# while /proc/<pid>/comm still carries their name. Full mode is the manual
+# process browser, so it may fall back to comm for a userspace process with an
+# executable link. Kernel threads have no exe link and are still skipped.
+# These entries are marked protected: they are visible in full mode, but normal
+# cleaning and the rule picker remain conservative.
+pc_proc_name_from_comm() {
+	_pn_pid=${1:-}
+	PI_PID=$_pn_pid
+	PI_NAME=""
+	PI_UID=""
+	PI_BASE=""
+	PI_IS_MAIN=0
+	PI_PROTECTED=1
+	PI_REASON=cmdline
+	pc_is_uint "$_pn_pid" || return 1
+	[ -L "$PC_PROC_ROOT/$_pn_pid/exe" ] || return 1
+	[ -r "$PC_PROC_ROOT/$_pn_pid/comm" ] || return 1
+	IFS= read -r PI_NAME < "$PC_PROC_ROOT/$_pn_pid/comm" 2>/dev/null || return 1
+	[ -n "$PI_NAME" ] || return 1
+	PI_BASE=${PI_NAME%%:*}
+	[ "$PI_NAME" = "$PI_BASE" ] && PI_IS_MAIN=1
+	return 0
+}
+
 pc_proc_read_uid() {
 	PI_UID=""
 	_pu_pid=${1:-}
@@ -1062,7 +1087,10 @@ pc_proc_read_uid() {
 # package/system names are protected. This deliberately keeps shells, magiskd,
 # ksud, native daemons and our own scripts out of reach.
 pc_proc_info() {
-	pc_proc_name "${1:-}" || return 1
+	if ! pc_proc_name "${1:-}"; then
+		[ "${2:-}" = "allow-comm" ] || return 1
+		pc_proc_name_from_comm "${1:-}" || return 1
+	fi
 	pc_proc_read_uid "$PI_PID" || return 1
 	if [ "$PI_UID" = "0" ]; then
 		PI_PROTECTED=1

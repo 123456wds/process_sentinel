@@ -7,7 +7,7 @@
 	var MOCK_KEY = 'process_sentinel_mock_v9';
 	var LABEL_CACHE_KEY = 'process_sentinel_labels_v1';
 	var THEME_KEY = 'process_sentinel_theme';
-	var MODULE_VERSION = '1.3.6';
+	var MODULE_VERSION = '1.3.7';
 	var POLL_SAVER = 10;
 	var POLL_BALANCED = 5;
 	var STATUS_REFRESH_MS = 1000;
@@ -3247,6 +3247,14 @@
 		});
 	}
 
+	function fullProcessLabel(name) {
+		name = String(name || '');
+		if (name.charAt(0) !== '/') return name;
+		var slash = name.lastIndexOf('/');
+		if (slash < 0 || slash === name.length - 1) return name;
+		return name.slice(slash + 1);
+	}
+
 	function loadFullProcesses() {
 		if (S.fetch.full) return Promise.resolve();
 		S.fetch.full = true;
@@ -3262,8 +3270,8 @@
 				});
 			});
 			list.sort(function (a, b) {
-				var c = collator.compare(a.name, b.name);
-				return c || (parseInt(a.pid, 10) - parseInt(b.pid, 10));
+				var c = collator.compare(fullProcessLabel(a.name), fullProcessLabel(b.name));
+				return c || collator.compare(a.name, b.name) || (parseInt(a.pid, 10) - parseInt(b.pid, 10));
 			});
 			S.fullProcesses = list;
 			S.fullLoaded = true;
@@ -3307,7 +3315,8 @@
 	function filterFullProcesses() {
 		var q = S.fullQuery.trim().toLowerCase();
 		return S.fullProcesses.filter(function (p) {
-			return !q || p.name.toLowerCase().indexOf(q) >= 0 || p.pid.indexOf(q) >= 0 || p.uid.indexOf(q) >= 0;
+			var label = fullProcessLabel(p.name).toLowerCase();
+			return !q || p.name.toLowerCase().indexOf(q) >= 0 || label.indexOf(q) >= 0 || p.pid.indexOf(q) >= 0 || p.uid.indexOf(q) >= 0;
 		});
 	}
 
@@ -3315,24 +3324,25 @@
 		var box = $('#fullProcList');
 		if (!box) return;
 		var rows = filterFullProcesses();
-		var limit = 200;
 		var html = '';
-		rows.slice(0, limit).forEach(function (p) {
+		rows.forEach(function (p) {
 			var checked = S.fullSelected.has(p.pid) ? ' checked' : '';
 			var tags = '';
 			if (p.protectedFlag) tags += '<span class="tag warn">受保护</span>';
 			if (p.uid === '0') tags += '<span class="tag error">root</span>';
 			if (p.name.charAt(0) === '/') tags += '<span class="tag">路径</span>';
+			var label = fullProcessLabel(p.name);
 			html += '<label class="full-proc-row">' +
 				'<input type="checkbox" data-full-pid="' + esc(p.pid) + '"' + checked + '>' +
-				'<span class="full-proc-main"><span class="full-proc-name">' + esc(p.name) + '</span>' +
-				'<span class="full-proc-meta">PID ' + esc(p.pid) + ' · UID ' + esc(p.uid) + ' · 启动 ' + esc(p.start) + '</span></span>' +
+				'<span class="full-proc-main"><span class="full-proc-name">' + esc(label) + '</span>' +
+				'<span class="full-proc-meta">PID ' + esc(p.pid) + ' · UID ' + esc(p.uid) + ' · 启动 ' + esc(p.start) +
+				(label !== p.name ? ' · ' + esc(p.name) : '') + '</span></span>' +
 				tags + '</label>';
 		});
 		if (!rows.length) {
 			box.innerHTML = emptyHtml('search', '没有匹配的进程', '换一个名称、PID 或 UID 搜索。');
 		} else {
-			box.innerHTML = html + (rows.length > limit ? '<p class="full-selection-note">匹配 ' + rows.length + ' 个，仅显示前 ' + limit + ' 个；请用搜索缩小范围。</p>' : '');
+			box.innerHTML = html;
 		}
 		var note = $('#fullProcNote');
 		if (note) note.textContent = '共 ' + S.fullProcesses.length + ' 个可读进程' + (rows.length !== S.fullProcesses.length ? (' · 匹配 ' + rows.length + ' 个') : '') + '。';
@@ -3344,7 +3354,7 @@
 		html += '<div class="callout error full-disclaimer">' + ic('alert') +
 			'<p><b>免责声明：</b>可结束任意进程，包括系统、原生、root、桌面、管理器以及模块自身相关进程。可能导致设备立即重启、数据丢失、系统功能异常或无法操作。风险与后果由使用者承担。</p></div>';
 		html += '<label class="search-box pick-search" style="margin-top:8px">' + ic('search') +
-			'<input id="fullSearch" type="search" inputmode="search" autocomplete="off" placeholder="搜索进程名 / PID / UID" value="' + esc(S.fullQuery) + '">' +
+			'<input id="fullSearch" type="search" inputmode="search" autocomplete="off" placeholder="搜索进程名 / 路径 / PID / UID" value="' + esc(S.fullQuery) + '">' +
 			'</label><p class="full-selection-note" id="fullProcNote"></p><div id="fullProcList" class="full-proc-list"></div>' +
 			'<p class="full-selection-note" id="fullSelectedSummary">已选择 0 个进程；提交后会再次确认</p>';
 		html += '<div class="sheet-actions"><button type="button" class="btn secondary" data-action="close-sheet">取消</button>' +

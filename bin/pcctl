@@ -135,9 +135,11 @@ cmd_processes() {
 		_pid=${_path##*/}
 		if [ "$_filter" = "full" ]; then
 			# Manual full mode sees every readable process, including protected
-			# and root processes. The caller supplies PID + start time when it
-			# later asks for a kill, so a recycled PID cannot be targeted.
-			pc_proc_info "$_pid" || continue
+			# and root processes. Userspace processes that cleared argv fall back
+			# to comm; kernel threads (no exe link) remain excluded. The caller
+			# supplies PID + start time when it later asks for a kill, so a
+			# recycled PID cannot be targeted.
+			pc_proc_info "$_pid" allow-comm || continue
 			pc_proc_start_time "$_pid" || continue
 			pc_emit "$PI_PID	$PI_UID	$PI_IS_MAIN	$PI_NAME	$PI_PROTECTED	$PST_START"
 			continue

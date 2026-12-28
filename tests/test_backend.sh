@@ -130,7 +130,7 @@ spawn_sleeper() {
 echo "== 1. defaults and protected configuration =="
 	new_env
 	S=$(PCTL status)
-	has "version is 1.3.6" "$S" "version=1.3.6"
+	has "version is 1.3.7" "$S" "version=1.3.7"
 	has "default saver poll = 10s" "$S" "poll_interval=10"
 has "screen-off timer = 1800s" "$S" "off_interval=1800"
 has "screen-off pulse budget = 5s" "$S" "pulse_seconds=5"
@@ -427,6 +427,34 @@ if printf '%s\n' "$FULL" | awk -F '\t' '$4=="system_server" && $5==1 && NF==6{ok
 	ok "full process list keeps protected/root processes visible"
 else
 	bad "full process list hid protected process"
+fi
+# A native vendor process may clear argv. Full mode falls back to comm for a
+# userspace exe, but kernel threads (no exe link) stay out.
+EMP=$SENTINEL_PROC/19991
+mkdir -p "$EMP"
+: > "$EMP/cmdline"
+printf 'dolbycodec2\n' > "$EMP/comm"
+printf 'Name:\tdolbycodec2\nUid:\t1047\t1047\t1047\t1047\n' > "$EMP/status"
+printf '19991 (dolbycodec2) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 5 0 1 0 100 1000 500 0\n' > "$EMP/stat"
+printf '1000 500 0 0 0 0 0 0 0 0\n' > "$EMP/statm"
+ln -s /vendor/bin/hw/dolbycodec2 "$EMP/exe"
+KTH=$SENTINEL_PROC/19992
+mkdir -p "$KTH"
+: > "$KTH/cmdline"
+printf 'pc_test_kthread_comm\n' > "$KTH/comm"
+printf 'Name:\tpc_test_kthread_comm\nUid:\t0\t0\t0\t0\n' > "$KTH/status"
+printf '19992 (pc_test_kthread_comm) S 2 0 0 0 -1 0 0 0 0 0 0 0 0 0 5 0 1 0 100 1000 500 0\n' > "$KTH/stat"
+printf '0 0 0 0 0 0 0 0 0 0\n' > "$KTH/statm"
+FULL2=$(PCTL processes full)
+if printf '%s\n' "$FULL2" | awk -F '\t' '$4=="dolbycodec2" && $2==1047 && $5==1 && NF==6{ok=1} END{exit !ok}'; then
+	ok "full process list falls back to comm for userspace without cmdline"
+else
+	bad "full process list missed empty-cmdline userspace process"
+fi
+if printf '%s\n' "$FULL2" | awk -F '\t' '$4=="pc_test_kthread_comm"{ok=1} END{exit ok}'; then
+	ok "full process list still excludes kernel threads without cmdline"
+else
+	bad "full process list included kernel thread without cmdline"
 fi
 FSTART=$(printf '%s\n' "$FULL" | awk -F '\t' '$4=="com.full.target"{print $6; exit}')
 FUID=$(printf '%s\n' "$FULL" | awk -F '\t' '$4=="com.full.target"{print $2; exit}')
