@@ -2,7 +2,7 @@
 # Process Sentinel shared library.
 # Target shell: Android mksh (/system/bin/sh). Do not replace with bash.
 
-PC_VERSION="1.3.7"
+PC_VERSION="1.3.8"
 PC_CONFIG_VERSION=3
 PC_POLL_SAVER="${SENTINEL_POLL_SAVER:-10}"
 PC_POLL_BALANCED="${SENTINEL_POLL_BALANCED:-5}"
@@ -52,6 +52,7 @@ PC_PKG_CACHE_USER="$PC_PKG_CACHE/user"
 PC_BACKUP_DIR="$PC_DATA_DIR/backups"
 PC_MIGRATION_MARKER="$PC_DATA_DIR/state/.v110-migrated"
 PC_SETUP_MARKER="$PC_DATA_DIR/state/.v130-ready"
+PC_GUIDE_SEEN="$PC_DATA_DIR/state/guide.seen"
 PC_SCREEN_SOURCE=""
 PC_TEST_PROCS="$PC_DATA_DIR/state/test-procs.tsv"
 PC_TEST_FIFO="$PC_DATA_DIR/state/test-proc.fifo"
@@ -1066,6 +1067,42 @@ pc_proc_name_from_comm() {
 	[ -n "$PI_NAME" ] || return 1
 	PI_BASE=${PI_NAME%%:*}
 	[ "$PI_NAME" = "$PI_BASE" ] && PI_IS_MAIN=1
+	return 0
+}
+
+# Kernel threads have no cmdline or exe; their comm is the only name we can
+# expose on the process-management page. Reading comm is still a cheap builtin
+# operation and lets the app page show all running tasks like a task manager.
+pc_proc_name_kernel() {
+	_pk_pid=${1:-}
+	PI_PID=$_pk_pid
+	PI_NAME=""
+	PI_UID=0
+	PI_BASE=""
+	PI_IS_MAIN=1
+	PI_PROTECTED=1
+	PI_REASON=kernel
+	pc_is_uint "$_pk_pid" || return 1
+	[ -r "$PC_PROC_ROOT/$_pk_pid/comm" ] || return 1
+	IFS= read -r PI_NAME < "$PC_PROC_ROOT/$_pk_pid/comm" 2>/dev/null || return 1
+	[ -n "$PI_NAME" ] || return 1
+	PI_BASE=${PI_NAME%%:*}
+	return 0
+}
+
+pc_proc_page_info() {
+	PI_KIND=""
+	if pc_proc_name "${1:-}"; then
+		PI_KIND=u
+		return 0
+	fi
+	if [ -L "$PC_PROC_ROOT/${1:-}/exe" ]; then
+		pc_proc_name_from_comm "${1:-}" || return 1
+		PI_KIND=u
+		return 0
+	fi
+	pc_proc_name_kernel "${1:-}" || return 1
+	PI_KIND=k
 	return 0
 }
 

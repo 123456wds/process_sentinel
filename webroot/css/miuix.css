@@ -1046,6 +1046,11 @@ main {
 	scrollbar-width: none;
 }
 .chips::-webkit-scrollbar { display: none; }
+.chips.secondary { margin-top: 5px; }
+.guide-link { padding: 0; border: 0; background: transparent; color: var(--primary); font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer; }
+.guide-link:active { opacity: .55; }
+.guide-list { margin: 6px 0 0; padding-left: 18px; color: var(--text-2); font-size: 12.5px; line-height: 1.65; }
+.guide-list li + li { margin-top: 4px; }
 .chip {
 	flex: 0 0 auto;
 	min-height: 30px;
@@ -1149,6 +1154,23 @@ main {
 	white-space: nowrap;
 }
 .app-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 3px; }
+.app-meta { margin-top: 2px; font-size: 10.5px; color: var(--text-4); line-height: 1.3; }
+.proc-group-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	margin-top: 4px;
+	padding: 12px 0 4px;
+	border-top: 1px solid var(--divider);
+	color: var(--text-2);
+	font-size: 12px;
+	font-weight: 600;
+}
+.proc-group-head:first-child { margin-top: 0; padding-top: 6px; border-top: 0; }
+.proc-group-count { color: var(--text-4); font-size: 11px; font-weight: 500; }
+.tag.proc-native { background: var(--primary-soft); color: var(--primary); }
+.tag.proc-kernel { background: var(--warning-soft); color: var(--warning); }
 .tag {
 	display: inline-flex;
 	align-items: center;

@@ -66,6 +66,8 @@ cmd_status() {
 	esac
 	_interval=$(pc_mode_interval)
 	_custom_ms=$CUSTOM_MS
+	_guide_seen=0
+	[ -r "$PC_GUIDE_SEEN" ] && _guide_seen=1
 	pc_test_proc_count
 
 	# Last hot reload lives in its own file so a watchdog startup can never
@@ -121,18 +123,37 @@ last_reload_old=$_rl_old
 last_reload_new=$_rl_new
 last_reload_residue=$_rl_res
 test_procs=$TEST_PROCS
+guide_seen=$_guide_seen
 now=$_now"
 }
 
 cmd_processes() {
 	_filter=${1:-all}
 	case "$_filter" in
-		all|apps|full) ;;
+		all|apps|full|page) ;;
 		*) fail "invalid-process-filter" ;;
 	esac
 	for _path in "$PC_PROC_ROOT"/[0-9]*; do
 		[ -d "$_path" ] || continue
 		_pid=${_path##*/}
+		if [ "$_filter" = "page" ]; then
+			# The process-management page shows every task: apps, native
+			# services and kernel threads. The final field is u (userspace) or
+			# k (kernel thread); frontend decides app/native from installed
+			# packages and keeps read-only entries read-only.
+			pc_proc_page_info "$_pid" || continue
+			if [ "$PI_KIND" = "u" ]; then
+				pc_proc_read_uid "$_pid" || continue
+				if [ "$PI_UID" = "0" ]; then
+					PI_PROTECTED=1
+					PI_REASON=root
+				fi
+			else
+				PI_UID=0
+			fi
+			pc_emit "$PI_PID	$PI_UID	$PI_IS_MAIN	$PI_NAME	$PI_PROTECTED	$PI_KIND"
+			continue
+		fi
 		if [ "$_filter" = "full" ]; then
 			# Manual full mode sees every readable process, including protected
 			# and root processes. Userspace processes that cleared argv fall back
@@ -1078,6 +1099,11 @@ watcher=$_watcher
 last_daemon_error=$_last_err"
 }
 
+cmd_guide_seen() {
+	: > "$PC_GUIDE_SEEN" 2>/dev/null || fail "write-failed"
+	printf 'ok=1\n'
+}
+
 cmd_logs() {
 	_type=${1:-detail}
 	_n=${2:-300}
@@ -1149,6 +1175,7 @@ case "$_cmd" in
 	clean-pid) cmd_clean_pid "$@" ;;
 	full-clean) cmd_full_clean "$@" ;;
 	backup) cmd_backup ;;
+	guide-seen) cmd_guide_seen ;;
 	export-logs) cmd_export_logs ;;
 	doctor) cmd_doctor ;;
 	logs) cmd_logs "$@" ;;

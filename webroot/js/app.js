@@ -7,7 +7,7 @@
 	var MOCK_KEY = 'process_sentinel_mock_v9';
 	var LABEL_CACHE_KEY = 'process_sentinel_labels_v1';
 	var THEME_KEY = 'process_sentinel_theme';
-	var MODULE_VERSION = '1.3.7';
+	var MODULE_VERSION = '1.3.8';
 	var POLL_SAVER = 10;
 	var POLL_BALANCED = 5;
 	var STATUS_REFRESH_MS = 1000;
@@ -344,6 +344,7 @@
 			var priorStamp = stamp(prior);
 			return {
 				v: 9,
+				guideSeen: true,
 				enabled: true,
 				mode: 'saver',
 				cleanPreset: 'rules',
@@ -566,7 +567,7 @@
 				'rules_total=' + data.rules.length, 'rules_active=' + activeRules().length,
 				'apps_selected=' + appTotal, 'apps_enabled=' + appEnabled, 'keep_total=' + (data.keep || []).length,
 				'last_poll=' + data.lastPoll, 'last_clean=' + data.lastClean, 'last_source=' + (data.lastSource || ''),
-				'daemon_rss_kb=' + mockRssKb(now), 'daemon_cpu_ticks=' + mockCpuTicks(now),
+				'daemon_rss_kb=' + mockRssKb(now), 'daemon_cpu_ticks=' + mockCpuTicks(now), 'guide_seen=' + (data.guideSeen === false ? '0' : '1'),
 				'last_reload_at=' + (data.lastReload ? data.lastReload.at : 0),
 				'last_reload_old=' + (data.lastReload ? data.lastReload.old : ''),
 				'last_reload_new=' + (data.lastReload ? data.lastReload.new : ''),
@@ -596,14 +597,18 @@
 			var now = nowSec(), ts = stamp(now);
 			if (c === 'status') return ok(statusLines());
 			if (c === 'yield') return ok('');
+			if (c === 'guide-seen') { data.guideSeen = true; save(); return ok(['ok=1']); }
 			if (c === 'processes') {
 				var appsOnly = a[0] === 'apps';
 				var full = a[0] === 'full';
+				var page = a[0] === 'page';
 				return ok(data.processes.filter(function (p) {
+					if (full && p.kind === 'k') return false;
 					if (!appsOnly) return true;
 					if (!p.name || p.name.charAt(0) === '/') return false;
 					return p.name.split(':')[0].indexOf('.') >= 0;
 				}).map(function (p) {
+					if (page) return [p.pid, p.uid, p.isMain ? 1 : 0, p.name, p.protected ? 1 : 0, p.kind || 'u'].join('\t');
 					var row = [p.pid, p.uid, p.isMain ? 1 : 0, p.name, p.protected ? 1 : 0];
 					if (full) row.push(p.start || 0);
 					return row.join('\t');
@@ -990,6 +995,9 @@
 		selected: new Map(),
 		processes: [],
 		procSig: '',
+		pageProcesses: [],
+		pageProcSig: '',
+		procCategory: 'all',
 		labels: new Map(),
 		labelsLoaded: false,
 		labelsAsked: {},
@@ -1032,6 +1040,8 @@
 		fullQuery: '',
 		fullSelected: new Map(),
 		fullLoaded: false,
+		fullLimit: 20,
+		guidePrompted: false,
 		pendingApps: {},
 		pendingRule: {},
 		pendingMode: false,
@@ -1432,6 +1442,26 @@
 		return changed;
 	}
 
+	function applyPageProcessesText(text) {
+		var out = [];
+		String(text || '').split(/\r?\n/).forEach(function (line) {
+			if (!line) return;
+			var p = line.split('\t');
+			if (p.length < 6) return;
+			var name = p[3] || '';
+			out.push({
+				pid: toInt(p[0], 0), uid: toInt(p[1], 0), isMain: p[2] === '1',
+				name: name, base: name.indexOf(':') >= 0 ? name.slice(0, name.indexOf(':')) : name,
+				protectedFlag: p[4] === '1', kind: p[5] === 'k' ? 'kernel' : 'user'
+			});
+		});
+		var sig = String(text || '');
+		var changed = sig !== S.pageProcSig;
+		S.pageProcSig = sig;
+		S.pageProcesses = out;
+		return changed;
+	}
+
 	function applyRulesText(text) {
 		var out = [];
 		String(text || '').split(/\r?\n/).forEach(function (line) {
@@ -1500,6 +1530,13 @@
 			getVisibleApps().slice(0, Math.max(S.appLimit, 40)).forEach(function (a) { want(a.pkg); });
 		}
 		S.selected.forEach(function (_flags, pkg) { want(pkg); });
+		if (S.page === 'apps' && S.pageProcesses.length) {
+			var installedPkgs = {};
+			S.installed.forEach(function (a) { installedPkgs[a.pkg] = true; });
+			S.pageProcesses.forEach(function (p) {
+				if (p.kind === 'user' && installedPkgs[p.base]) want(p.base);
+			});
+		}
 		wanted = wanted.slice(0, 64);
 		if (!wanted.length) {
 			S.labelsLoaded = true;
@@ -1555,9 +1592,10 @@
 	function loadAppsAndProcesses(showErrors) {
 		if (S.fetch.apps) return Promise.resolve();
 		S.fetch.apps = true;
-		return Promise.all([api('apps'), api('processes', 'apps')]).then(function (res) {
+		return Promise.all([api('apps'), api('processes', 'apps'), api('processes', 'page')]).then(function (res) {
 			applyAppsText(res[0]);
 			applyProcessesText(res[1]);
+			applyPageProcessesText(res[2]);
 			renderAppList();
 			renderRuleApps();
 			if (S.sheet && S.sheet.type === 'appPicker') renderSheet(true);
@@ -1570,11 +1608,23 @@
 	function refreshProcesses(quiet, allProcesses) {
 		if (S.fetch.processes) return Promise.resolve();
 		S.fetch.processes = true;
-		return api('processes', allProcesses ? 'all' : 'apps').then(function (text) {
-			if (applyProcessesText(text)) {
+		var p;
+		if (allProcesses) {
+			p = api('processes', 'all').then(function (text) {
+				applyProcessesText(text);
+			});
+		} else {
+			p = Promise.all([api('processes', 'apps'), api('processes', 'page')]).then(function (res) {
+				var appChanged = applyProcessesText(res[0]);
+				var pageChanged = applyPageProcessesText(res[1]);
+				return appChanged || pageChanged;
+			});
+		}
+		return p.then(function (changed) {
+			if (allProcesses || changed) {
 				if (S.page === 'apps') renderAppList(true);
 				if (S.sheet && S.sheet.type === 'app') renderSheet(true);
-				renderRuleApps();
+				if (allProcesses || changed) renderRuleApps();
 			}
 		}).catch(function (e) {
 			if (!quiet) toastError(e);
@@ -1792,19 +1842,165 @@
 		return html;
 	}
 
+	function knownProcessApps() {
+		var map = new Map();
+		S.installed.forEach(function (a) { map.set(a.pkg, a); });
+		S.selected.forEach(function (_flags, pkg) {
+			if (!map.has(pkg)) map.set(pkg, { pkg: pkg, type: 'missing', locked: false });
+		});
+		return map;
+	}
+
+	function pageProcessKind(p, appMap) {
+		if (p.kind === 'kernel') return 'kernel';
+		return appMap.has(p.base) ? 'app' : 'native';
+	}
+
+	function procLetterIcon(label, kind) {
+		var safe = String(label || '').replace(/[^A-Za-z0-9\u4e00-\u9fff]/g, '');
+		var letter = (safe.charAt(0) || '?').toUpperCase();
+		var hue = hashHue((kind === 'kernel' ? 'kernel:' : 'native:') + String(label || ''));
+		var style = '--icon-bg:hsl(' + hue + ' 72% 93%);--icon-fg:hsl(' + hue + ' 42% 34%)';
+		return '<span class="app-icon" style="' + style + '" aria-hidden="true"><span>' + esc(letter) + '</span></span>';
+	}
+
+	function buildPageProcessRows() {
+		var appMap = knownProcessApps();
+		var q = S.appQuery.trim().toLowerCase();
+		var groups = { app: [], native: [], kernel: [] };
+		var counts = { app: 0, native: 0, kernel: 0 };
+		S.pageProcesses.forEach(function (p) {
+			var kind = pageProcessKind(p, appMap);
+			var app = kind === 'app' ? appMap.get(p.base) : null;
+			counts[kind]++;
+			var hay = [p.name, p.base, String(p.pid), String(p.uid), fullProcessLabel(p.name)];
+			if (app) hay.push(app.pkg, appLabel(app.pkg));
+			if (q && hay.join(' ').toLowerCase().indexOf(q) < 0) return;
+			groups[kind].push({ p: p, kind: kind, app: app });
+		});
+		Object.keys(groups).forEach(function (kind) {
+			groups[kind].sort(function (a, b) {
+				var ka = a.kind === 'app' && a.app ? appLabel(a.app.pkg) : fullProcessLabel(a.p.name);
+				var kb = b.kind === 'app' && b.app ? appLabel(b.app.pkg) : fullProcessLabel(b.p.name);
+				var c = collator.compare(ka, kb);
+				return c || collator.compare(a.p.name, b.p.name) || (parseInt(a.p.pid, 10) - parseInt(b.p.pid, 10));
+			});
+		});
+		return { groups: groups, counts: counts };
+	}
+
+	function procRowHtml(item) {
+		var p = item.p, kind = item.kind, app = item.app;
+		var flags = kind === 'app' ? S.selected.get(p.base) : null;
+		var title, sub = '', icon, tags = '', right = '';
+		if (kind === 'app') {
+			title = appLabel(app.pkg);
+			sub = title !== p.name ? p.name : '';
+			icon = appIconHtml({ pkg: app.pkg, label: title }, '');
+			tags += '<span class="tag">' + esc(app.type === 'system' ? '系统应用' : (app.type === 'missing' ? '未安装' : '用户应用')) + '</span>';
+			if (app.locked) tags += '<span class="tag lock">' + ic('lock') + '系统保护</span>';
+			if (flags) {
+				tags += '<span class="tag ' + (flags.enabled ? 'primary' : '') + '">' + esc(appModeText(flags)) + '</span>';
+				if (!flags.enabled) tags += '<span class="tag">已暂停</span>';
+			}
+			if (p.protectedFlag && !app.locked) tags += '<span class="tag lock">受保护</span>';
+			right = '<span class="app-right"><button type="button" class="icon-btn" data-proc-app="' + esc(app.pkg) + '" aria-label="查看 ' + esc(title) + ' 详情">' + ic('chevron') + '</button></span>';
+		} else if (kind === 'native') {
+			title = fullProcessLabel(p.name);
+			sub = title !== p.name ? p.name : '';
+			icon = procLetterIcon(title, 'native');
+			tags += '<span class="tag proc-native">原生</span>';
+			if (p.name.charAt(0) === '/') tags += '<span class="tag">路径</span>';
+			if (p.protectedFlag) tags += '<span class="tag lock">受保护</span>';
+			if (String(p.uid) === '0') tags += '<span class="tag error">root</span>';
+		} else {
+			title = p.name;
+			icon = procLetterIcon(title, 'kernel');
+			tags += '<span class="tag proc-kernel">内核线程</span>';
+		}
+		var mainTag = kind === 'app' ? 'button' : 'div';
+		var mainAttrs = kind === 'app'
+			? ' type="button" class="app-main" data-proc-app="' + esc(app.pkg) + '"'
+			: ' class="app-main"';
+		var meta = 'PID ' + esc(p.pid) + ' · UID ' + esc(p.uid) + (kind === 'app' ? (p.isMain ? ' · 主进程' : ' · 子进程') : '');
+		return '<div class="app-row proc-row' + (kind === 'app' ? '' : ' proc-' + kind) + '">' +
+			icon +
+			'<' + mainTag + mainAttrs + '>' +
+			'<span class="app-title">' + esc(title) + '</span>' +
+			(sub ? '<span class="app-sub">' + esc(sub) + '</span>' : '') +
+			(tags ? '<span class="app-tags">' + tags + '</span>' : '') +
+			'<span class="app-meta">' + meta + '</span>' +
+			'</' + mainTag + '>' + right + '</div>';
+	}
+
+	function renderProcPage(preserveScroll) {
+		var box = $('#procList');
+		if (!box) return;
+		var y = window.scrollY;
+		var built = buildPageProcessRows();
+		var labels = { app: '应用进程', native: '原生服务', kernel: '内核线程' };
+		var order = S.procCategory === 'all' ? ['app', 'native', 'kernel'] : [S.procCategory];
+		var html = '', shown = 0;
+		order.forEach(function (kind) {
+			var items = built.groups[kind];
+			if (!items.length) return;
+			shown += items.length;
+			if (S.procCategory === 'all') {
+				html += '<div class="proc-group-head"><span>' + labels[kind] + '</span><span class="proc-group-count">' + items.length + '</span></div>';
+			}
+			items.forEach(function (item) { html += procRowHtml(item); });
+		});
+		if (!html) {
+			var noMatch = S.appQuery.trim() !== '';
+			box.innerHTML = noMatch
+				? emptyHtml('search', '没有匹配的进程', '换一个进程名、路径、PID 或 UID 搜索。')
+				: emptyHtml('apps', '没有进程', '当前没有可读取的进程。');
+		} else {
+			box.innerHTML = html;
+		}
+		var note = '共 ' + S.pageProcesses.length + ' 个进程 · 应用 ' + built.counts.app + ' · 原生 ' + built.counts.native + ' · 内核 ' + built.counts.kernel;
+		if (S.appQuery.trim()) note += ' · 当前匹配 ' + shown + ' 个';
+		setText('appSummary', note);
+		if (preserveScroll) window.scrollTo(0, y);
+	}
+
+	function setProcChrome() {
+		var isApp = S.procCategory === 'app';
+		$$('#procCategories .chip').forEach(function (chip) {
+			chip.classList.toggle('active', chip.getAttribute('data-category') === S.procCategory);
+		});
+		var filters = $('#appFilters'); if (filters) filters.hidden = !isApp;
+		var cleanBtn = $('#btnCleanApps'); if (cleanBtn) cleanBtn.hidden = !isApp;
+		var appBox = $('#appList'); if (appBox) appBox.hidden = !isApp;
+		var procBox = $('#procList'); if (procBox) procBox.hidden = isApp;
+		var more = $('#btnMoreApps'); if (!isApp && more) more.hidden = true;
+		var search = $('#appSearch'); if (search) search.placeholder = isApp ? '搜索应用名或包名' : '搜索进程名 / 路径 / PID / UID';
+		var title = $('#procCardTitle'); if (title) title.textContent = S.procCategory === 'app' ? '应用进程' : (S.procCategory === 'native' ? '原生服务' : (S.procCategory === 'kernel' ? '内核线程' : '全部进程'));
+	}
+
 	function renderAppList(preserveScroll) {
 		var list = $('#appList');
 		if (!list) return;
 		var y = window.scrollY;
 		var html = '';
+		setProcChrome();
 		if (!S.appsLoaded) {
 			html = skeletonRows(6);
-			setText('appSummary', '正在加载应用…');
+			setText('appSummary', S.procCategory === 'app' ? '正在加载应用…' : '正在读取进程…');
 			var btn = $('#btnCleanApps');
 			if (btn) btn.disabled = true;
 			var more0 = $('#btnMoreApps');
 			if (more0) more0.hidden = true;
-			list.innerHTML = html;
+			if (S.procCategory === 'app') {
+				list.innerHTML = html;
+			} else {
+				var procBox = $('#procList');
+				if (procBox) procBox.innerHTML = html;
+			}
+			return;
+		}
+		if (S.procCategory !== 'app') {
+			renderProcPage(preserveScroll);
 			return;
 		}
 
@@ -3101,6 +3297,80 @@
 		return html;
 	}
 
+	function guideSection(title, items) {
+		var html = '<div class="sheet-section"><h3 class="sheet-section-title">' + esc(title) + '</h3><ul class="guide-list">';
+		items.forEach(function (item) { html += '<li>' + item + '</li>'; });
+		return html + '</ul></div>';
+	}
+
+	function buildGuideSheet() {
+		var html = sheetHead('info', '使用说明', '按需查看，随时可从这里回来', '');
+		html += '<div class="callout info">' + ic('info') +
+			'<p><b>建议顺序</b><br>先确认清理中心的总开关和轮询方式，再在规则名单或进程页指定目标，最后查看监控日志确认结果。</p></div>';
+		html += guideSection('五个页面', [
+			'<b>清理中心</b>：总开关、深度省电 / 均衡 / 自定义轮询、保守模式与立即清理。',
+			'<b>进程</b>：按“全部 / 应用 / 原生 / 内核”分类；点应用进程打开详情；原生和内核只读。',
+			'<b>规则名单</b>：进程规则支持完全 / 模糊匹配和主 / 子范围；应用规则有独立开关；另有不清理名单。',
+			'<b>工具测试</b>：测试进程、按 PID 清理、导入 / 导出、热重载与完全模式。',
+			'<b>监控日志</b>：CPU / 内存曲线、详细 / 简洁 / 已清除日志和导出。'
+		]);
+		html += guideSection('自动清理', [
+			'自动清理按“普通清理 / 深度清理 / 按规则”工作；系统保护名单优先于普通 / 深度清理。',
+			'普通只处理用户安装的应用，深度清理扩大到未被保护的系统应用；按规则模式由启用的规则决定。',
+			'不清理名单只影响普通 / 深度；按规则模式仍按规则处理。',
+			'同一进程名在短时间内反复出现会自动降温：30 秒起逐次翻倍，最高 10 分钟；手动清理不受这个限制。',
+			'总开关关闭后自动清理停止，但手动清理仍可使用。'
+		]);
+		html += guideSection('进程页与完全模式', [
+			'进程页的“全部”包含应用、原生服务和内核线程；“应用”分类保留应用规则、详情和手动清理。',
+			'原生 / 内核进程在进程页只读；需要手动结束请进入“工具测试 → 完全模式”。',
+			'完全模式必须连续确认，可处理受保护、原生和 root 进程；它忽略保护名单和不清理名单，可能导致系统异常或无法开机。',
+			'完全模式列表打开时显示 20 条，“查看更多”每次增加 50 条，直到全部显示；搜索时也从 20 条匹配结果开始。',
+			'没有命令行的内核线程不会出现在完全模式列表中（进程页可以查看它们）。'
+		]);
+		html += guideSection('轮询与功耗', [
+			'深度省电每 10 秒、均衡高效每 5 秒；自定义可按时 / 分 / 秒设置，或在全 0 时用 0.1–0.9 秒亚秒滑条。',
+			'轮询越短，CPU 和耗电越高；建议先用默认模式观察监控页。',
+			'自动轮询主要检查新增 PID，并保留定期全量扫描；息屏后停止亮屏轮询，每 30 分钟最多唤醒 5 秒做一次有预算的检查。'
+		]);
+		html += guideSection('遇到问题', [
+			'先运行自检、查看日志，再尝试热重载；仍异常时导出日志。',
+			'规则未命中、系统保护、不清理名单或冷却都会让自动清理跳过；可在日志中确认原因。',
+			'进程页的原生和内核项只读，不能在此结束；完全模式才是手动处理任意进程的入口。'
+		]);
+		html += '<p class="sheet-note">之后可随时从清理中心标题旁“使用说明”或右上角 ⓘ 打开本说明。</p>';
+		html += '<div class="sheet-actions"><button type="button" class="btn primary" data-action="close-sheet">' + ic('check') + '<span>开始使用</span></button></div>';
+		return html;
+	}
+
+	function openGuideSheet() {
+		showSheet('guide');
+	}
+
+	function markGuideSeen() {
+		if (S.status) S.status.guide_seen = '1';
+		return api('guide-seen').catch(function () {});
+	}
+
+	function showFirstRunDialog() {
+		confirmDialog({
+			title: '首次使用提示',
+			text: '自动清理会按你选择的保守模式工作。\n\n建议先了解清理设置与完全模式；不确定时可用“按规则”或关闭总开关。\n\n之后可随时在清理中心或右上角 ⓘ 打开使用说明。',
+			cancelLabel: '跳过',
+			confirmLabel: '查看使用说明',
+			onConfirm: openGuideSheet
+		});
+	}
+
+	function maybeShowFirstRunGuide() {
+		if (!S.ready || S.guidePrompted) return;
+		var st = S.status || {};
+		if (st.guide_seen !== '0' || S.sheet) return;
+		if (!$('#dialog').hidden) return;
+		S.guidePrompted = true;
+		markGuideSeen().then(function () { showFirstRunDialog(); });
+	}
+
 	function buildModuleInfoSheet() {
 		var st = S.status || {};
 		var html = sheetHead('shield', '进程哨兵', 'v' + esc(MODULE_VERSION) + ' · 作者 ' + esc(MODULE_AUTHOR), '');
@@ -3122,7 +3392,8 @@
 			'<span class="tag">应用规则 ' + (st.apps_enabled === undefined ? toInt(st.apps_selected, 0) : toInt(st.apps_enabled, 0)) + ' / ' + toInt(st.apps_selected, 0) + '</span>' +
 			'</div>' +
 			'<p class="sheet-note">模块 ID：process_sentinel · 不挂载系统文件、不使用元模块。作者：' + esc(MODULE_AUTHOR) + ' · Miuix 风格 WebUI。</p></div>';
-		html += '<div class="sheet-actions"><button type="button" class="btn primary" data-action="close-sheet">' + ic('check') + '<span>完成</span></button></div>';
+		html += '<div class="sheet-actions"><button type="button" class="btn secondary" data-action="guide-open">' + ic('info') + '<span>使用说明</span></button>' +
+			'<button type="button" class="btn primary" data-action="close-sheet">' + ic('check') + '<span>完成</span></button></div>';
 		return html;
 	}
 
@@ -3289,6 +3560,7 @@
 		return loadFullProcesses().then(function () {
 			S.fullSelected = new Map();
 			S.fullQuery = '';
+			S.fullLimit = 20;
 			showSheet('fullPicker');
 		}).catch(toastError).then(function () {
 			if (btn && btn.isConnected) {
@@ -3324,8 +3596,10 @@
 		var box = $('#fullProcList');
 		if (!box) return;
 		var rows = filterFullProcesses();
+		var limit = Math.min(rows.length, Math.max(20, S.fullLimit || 20));
+		var shown = rows.slice(0, limit);
 		var html = '';
-		rows.forEach(function (p) {
+		shown.forEach(function (p) {
 			var checked = S.fullSelected.has(p.pid) ? ' checked' : '';
 			var tags = '';
 			if (p.protectedFlag) tags += '<span class="tag warn">受保护</span>';
@@ -3345,7 +3619,14 @@
 			box.innerHTML = html;
 		}
 		var note = $('#fullProcNote');
-		if (note) note.textContent = '共 ' + S.fullProcesses.length + ' 个可读进程' + (rows.length !== S.fullProcesses.length ? (' · 匹配 ' + rows.length + ' 个') : '') + '。';
+		if (note) note.textContent = '共 ' + S.fullProcesses.length + ' 个可读进程' +
+			(rows.length !== S.fullProcesses.length ? (' · 匹配 ' + rows.length + ' 个') : '') +
+			' · 已显示 ' + shown.length + ' 个。';
+		var more = $('#btnFullMore');
+		if (more) {
+			more.hidden = rows.length <= limit;
+			more.setAttribute('aria-label', more.hidden ? '没有更多进程' : '查看更多进程，还有 ' + (rows.length - limit) + ' 个');
+		}
 		updateFullCleanButton();
 	}
 
@@ -3356,6 +3637,7 @@
 		html += '<label class="search-box pick-search" style="margin-top:8px">' + ic('search') +
 			'<input id="fullSearch" type="search" inputmode="search" autocomplete="off" placeholder="搜索进程名 / 路径 / PID / UID" value="' + esc(S.fullQuery) + '">' +
 			'</label><p class="full-selection-note" id="fullProcNote"></p><div id="fullProcList" class="full-proc-list"></div>' +
+			'<button type="button" class="btn ghost full" id="btnFullMore" data-action="full-more" hidden>查看更多</button>' +
 			'<p class="full-selection-note" id="fullSelectedSummary">已选择 0 个进程；提交后会再次确认</p>';
 		html += '<div class="sheet-actions"><button type="button" class="btn secondary" data-action="close-sheet">取消</button>' +
 			'<button type="button" class="btn danger-fill" id="btnFullClean" data-action="full-clean-selected" disabled>' + ic('alert') + '<span>清理所选（0）</span></button></div>';
@@ -3472,6 +3754,7 @@
 			case 'backup': html = buildBackupSheet(S.sheet.result || {}); break;
 			case 'logsExport': html = buildLogsExportSheet(S.sheet.result || {}); break;
 			case 'moduleInfo': html = buildModuleInfoSheet(); break;
+			case 'guide': html = buildGuideSheet(); break;
 			case 'reloadResult': html = buildReloadSheet(S.sheet.result || {}); break;
 			case 'reloadProgress': html = buildReloadProgressSheet(); break;
 			case 'reloadError': html = buildReloadErrorSheet(); break;
@@ -3519,6 +3802,7 @@
 			if (fullSearch) {
 				fullSearch.addEventListener('input', function () {
 					S.fullQuery = fullSearch.value || '';
+					S.fullLimit = 20;
 					fillFullProcessList();
 				});
 			}
@@ -3535,6 +3819,13 @@
 					if (!proc) return;
 					if (cb.checked) S.fullSelected.set(pid, proc); else S.fullSelected.delete(pid);
 					updateFullCleanButton();
+				});
+			}
+			var fullMore = $('#btnFullMore');
+			if (fullMore) {
+				fullMore.addEventListener('click', function () {
+					S.fullLimit = Math.max(20, S.fullLimit || 20) + 50;
+					fillFullProcessList();
 				});
 			}
 		}
@@ -4113,6 +4404,7 @@
 		var action = target.getAttribute('data-action');
 		if (!action) return;
 		if (action === 'close-sheet') { closeSheet(); return; }
+		if (action === 'guide-open') { showSheet('guide'); return; }
 		if (action === 'sheet-clean-app') {
 			if (S.sheet && S.sheet.type === 'app') askCleanApp(S.sheet.pkg);
 			return;
@@ -4241,6 +4533,7 @@
 		$('#btnSelfcheck').addEventListener('click', openSelfcheck);
 		$('#btnSelfcheckTop').addEventListener('click', openSelfcheck);
 		$('#btnModuleInfo').addEventListener('click', openModuleInfo);
+		$('#btnGuide').addEventListener('click', openGuideSheet);
 		$('#btnCleanNow').addEventListener('click', function () { askCleanNow(this); });
 		$('#btnReload').addEventListener('click', askReload);
 		$('#btnCleanApps').addEventListener('click', askCleanApps);
@@ -4268,6 +4561,16 @@
 				ensureLabelsForVisible(100);
 			}, 140);
 		});
+		$('#procCategories').addEventListener('click', function (e) {
+			var chip = e.target.closest('.chip');
+			if (!chip) return;
+			var category = chip.getAttribute('data-category');
+			if (!category || category === S.procCategory) return;
+			S.procCategory = category;
+			S.appLimit = PAGE_SIZE;
+			renderAppList(true);
+			ensureLabelsForVisible(100);
+		});
 		$('#appFilters').addEventListener('click', function (e) {
 			var chip = e.target.closest('.chip');
 			if (!chip) return;
@@ -4277,6 +4580,13 @@
 			$$('#appFilters .chip').forEach(function (c) { c.classList.toggle('active', c === chip); });
 			renderAppList(true);
 			ensureLabelsForVisible(100);
+		});
+		$('#procList').addEventListener('click', function (e) {
+			var target = e.target.closest && e.target.closest('[data-proc-app]');
+			if (!target) return;
+			S.sheet = { type: 'app', pkg: target.getAttribute('data-proc-app') };
+			renderSheet();
+			openSheetEl();
 		});
 		$('#btnRefreshApps').addEventListener('click', function () {
 			var btn = this;
@@ -4501,6 +4811,7 @@
 			loadPageData(S.page);
 			loadResourceHistory();
 			loadKeep(true);
+			setTimeout(maybeShowFirstRunGuide, 700);
 			// Warm the other two pages after the interactive frame. This keeps
 			// the first paint fast while making later bottom-bar switches hit
 			// already-rendered data.

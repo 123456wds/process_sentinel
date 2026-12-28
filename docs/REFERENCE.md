@@ -54,7 +54,7 @@ init
 
 - `pcctl status` 直接读取看门狗保存的屏幕阶段，不再在每次 WebUI 轮询时调用 `getprop` / `dumpsys`；状态输出改用一个 mksh 内建 `print`，避免为每行输出 fork 一次外部 `printf`。
 - 进程/规则/安装列表和日志写入也改用内建输出；清理扫描先读 `/proc/<pid>/cmdline`，只有真正命中规则/应用时才读取 `status` 的 UID（之前每个进程都读一遍）。
-- 应用页的周期进程扫描使用 `processes apps`，在读取 UID 前跳过内核线程、绝对路径和非包名进程；规则页的进程选择仍会请求完整列表。
+- 进程页的周期刷新使用两个轻量接口：`processes apps` 供应用分类的分组/规则管理，`processes page` 供“全部 / 原生 / 内核”视图（含内核线程 comm）。后者不参与自动清理；规则页的进程选择仍使用 `processes all`。
 - 清理预算计时优先使用 mksh 的 `SECONDS`，不再每扫描 8 个进程 fork 一次 `date`；每次扫描结束清空规则/应用缓存数组。
 - 亮屏使用期间不运行 inotifyd：只保留看门狗，每 5 秒用一次轻量屏幕检查（没有可读背光节点时为 30 秒）。屏幕关闭后才启动事件监听，亮屏后立即停止；监听回调按开关状态去重且不加载公共库。
 - 首次初始化/修复完成后写入 `.v130-ready`，之后每次 `pcctl` 只用内建测试判断文件是否存在，不再每次执行 `mkdir -p` / `chmod`。
@@ -84,7 +84,7 @@ init
 
 v1.3.5 的**完全模式**是另一条独立边界，且只能由用户手动触发：
 
-- 不受上述 UID 0、路径、系统关键进程和受保护应用判断限制；进程列表来自 `pcctl processes full`，包含 `/` 路径、原生、root 和受保护应用。没有 `/proc/<pid>/exe` 链接的内核线程仍然不会被列出；v1.3.7 起，清空 argv 的用户态进程会回退读取 `comm`，标记为受保护。UI 不再只渲染前 200 条；路径进程用短名作主标题、完整路径作元信息，搜索同时匹配两者；
+- 不受上述 UID 0、路径、系统关键进程和受保护应用判断限制；进程列表来自 `pcctl processes full`，包含 `/` 路径、原生、root 和受保护应用。没有 `/proc/<pid>/exe` 链接的内核线程仍然不会被列出；清空 argv 的用户态进程会回退读取 `comm`，标记为受保护。路径进程用短名作主标题、完整路径作元信息，搜索同时匹配两者；v1.3.8 起首屏显示 20 条，列表下方“查看更多”每次增加 50 条直到全部显示，选中的 PID 跨分页保留；
 - 忽略内置保护名单和普通/深度的 `keep.tsv` 不清理名单；`watchdog.sh` 与自动清理不调用完全模式；
 - UI 必须先通过两次确认才能打开进程列表，用户逐个勾选，执行前再确认一次，并持续显示免责声明；
 - `pcctl full-clean` 只接受 `pid:start:uid` 三元组并交给独立后台助手；助手等待 UI 收到回执、脱离管理器 cgroup，然后重新校验启动时间与 UID 再结束进程。它不再做常规保护判断；
@@ -152,6 +152,7 @@ com.example.main
 - `state/packages/all/<包名>` 与 `state/packages/user/<包名>`：包分类标记；全量目录包含所有已安装包，user 目录只包含 `pm list packages -3` 返回的用户包。`pc_packages_refresh` 会原子替换整个 `state/packages` 目录，并在成功后标记扫描 dirty。
 - `state/scan.dirty`：规则、应用、策略、名单或包缓存发生变化时写入；看门狗下一次自动清理会执行全量扫描并删除该文件。
 - `state/kill-cooldown.tsv`：自动/脉冲清理的按进程名冷却状态，`name<TAB>last_centiseconds<TAB>strikes`；由成功 kill 写入，规则/应用/名单/配置变化时清空。
+- `state/guide.seen`：首次使用提示已显示标记。状态接口输出 `guide_seen=0|1`；`pcctl guide-seen` 写入。仅在全新安装（数据目录原本不存在）时缺失并触发一次；`customize.sh` 在已有数据目录的覆盖安装中预先写入，`uninstall.sh` 删除整个数据目录。
 - `state/reload.info`：最近一次热重载的旧 PID、新 PID、时间和残留计数。
 - `logs/detail.log`、`logs/simple.log`、`logs/cleaned.log`、`logs/watchdog.log`、`logs/resource.log`。
 - `logs/resource.log`：看门狗资源采样 `时间<TAB>PID<TAB>RSS_KiB<TAB>CPU_ticks`；`CPU_ticks` 是进程累计 1/100 秒，界面用相邻采样的差值计算 CPU 占用。采样在亮屏主循环中最多每秒一次，省电/均衡模式的实际采样间隔跟随轮询睡眠周期；超过 512 KB 时随其他日志轮转。
@@ -165,7 +166,7 @@ com.example.main
   "schema": 1,
   "id": "process_sentinel",
   "name": "进程哨兵",
-  "version": "1.3.7",
+  "version": "1.3.8",
   "exportedAt": "2026-12-21T20:00:00+0800",
   "config": { "enabled": true, "mode": "custom", "custom_ms": 500, "clean_preset": "normal", "clean_target": "child" },
   "rules": [{ "id": "r001", "enabled": true, "mode": "exact", "name": "com.miui.analytics", "main": true, "child": true }],
@@ -181,8 +182,9 @@ WebUI 的所有操作都经过模块内的 `bin/pcctl`；也可以从 root shell
 | 命令 | 作用 |
 | --- | --- |
 | `pcctl status` | 输出 `key=value` 状态（WebUI 每 1 秒读取） |
-| `pcctl processes [all\|apps\|full]` | 扫描当前进程，输出 `pid, uid, isMain, name, protected`；`apps` 是应用页的轻量包名过滤；`full` 追加启动时间，供完全模式手动选择 |
+| `pcctl processes [all\|apps\|full\|page]` | 扫描当前进程；`all`/`apps` 输出 `pid, uid, isMain, name, protected`；`full` 追加启动时间，供完全模式手动选择；`page` 追加 `kind`（`u` 用户态 / `k` 内核线程），供进程管理页分类，包含无 cmdline 的内核线程 |
 | `pcctl apps` | 输出 `installed` 和 `selected` 行，供 WebUI 合并 |
+| `pcctl guide-seen` | 写入首次使用提示已显示标记；状态接口返回 `guide_seen` |
 | `pcctl rules` | 输出六列规则 TSV |
 | `pcctl rule-add <exact\|fuzzy> <name> [main] [child]` | 添加规则，`main/child` 默认 1，至少一个为 1 |
 | `pcctl rule-toggle <id> <0\|1>` / `pcctl rule-delete <id>` | 开关 / 删除单条规则 |
@@ -272,6 +274,7 @@ process_sentinel/
 - v1.3.5 将页面分为五个底栏分类（清理中心 / 应用进程 / 规则名单 / 工具测试 / 监控日志），清理策略卡改称“保守模式”；加入长按多选条、按进程不清理名单、配置导入面板，以及带二次确认和免责声明的完全模式手动选择器。
 - v1.3.6 给自定义轮询加入时/分/秒独立输入框，保留时/分/秒为零时的 0.1–0.9 秒亚秒滑条；保守模式卡片注明自动降温机制。
 - v1.3.7 的完全模式进程列表显示所有读到的进程行；`/vendor/bin/hw/dolbycodec2` 这类路径进程显示为 `dolbycodec2`，完整路径在 PID/UID 行；空 cmdline、有 exe 的用户态进程回退显示 comm。
+- v1.3.8 将进程页改为“进程管理”：默认全部进程，按“全部 / 应用 / 原生 / 内核”分类，应用分类保留原筛选；全部视图分段应用进程、原生服务、内核线程，并支持应用详情入口和全字段搜索。完全模式改为首屏 20 条 + 每次“查看更多”50 条，直到全部显示。首次全新安装弹出使用提示（可跳过）；清理中心标题旁和右上角 ⓘ 中提供长期“使用说明”入口。
 - v1.1.x 起的“添加规则”区域使用更大的 58px 输入框、明确标签与提示、匹配方式分段控件、主/子进程两项独立开关和通栏主按钮；v1.2.0 又给应用规则行加上 Miuix 风格开关，并让进程规则的范围标签可点击修改；v1.3.0 的测试进程卡片复用输入框、范围胶囊和主/次按钮；v1.3.2 将应用规则开关移到规则页、测试进程移到独立底栏“测试”页，并新增模式滑条和顶栏外观按钮；v1.3.3 在应用页增加资源卡片，使用低对比深色配色。
 
 ## 本地测试
@@ -281,7 +284,7 @@ process_sentinel/
 bash tests/test_backend.sh
 ```
 
-当前结果：**229 passed, 0 failed**。覆盖默认行为、任意规则名与逐条主/子范围、应用独立范围与开关、旧三列应用兼容、运行中修改进程规则范围、批量规则开关/范围、PID/UID、受保护对象、总开关、测试进程创建/命名/清理/停止/TTL、UID 0 测试进程登记例外与同名校验、普通/深度清理范围与目标、按进程不清理名单及作用域、系统应用和保护名单、自定义亚秒/时分秒取值及实际 0.2 秒节奏、PID 复用/旧格式脏锁清理、看门狗资源采样与 `resources` 命令、增量 PID 扫描、PID 水位范围扫描与跳扫、dirty 重建、配置备份（含 `keep`）、日志导出、规则清空、旧配置迁移、跨日、日志轮转、亮屏单进程/息屏事件监听生命周期、热重载进程组清理、应用页进程过滤、PTY fd 继承安全、脉冲预算截断，以及完全模式进程列表与手动结束、空 cmdline 用户态的 comm 回退、无 exe 内核线程排除、按名字冷却与手动绕过、自定义 H/M/S 边界。
+当前结果：**233 passed, 0 failed**。覆盖默认行为、任意规则名与逐条主/子范围、应用独立范围与开关、旧三列应用兼容、运行中修改进程规则范围、批量规则开关/范围、PID/UID、受保护对象、总开关、测试进程创建/命名/清理/停止/TTL、UID 0 测试进程登记例外与同名校验、普通/深度清理范围与目标、按进程不清理名单及作用域、系统应用和保护名单、自定义亚秒/时分秒取值及实际 0.2 秒节奏、PID 复用/旧格式脏锁清理、看门狗资源采样与 `resources` 命令、增量 PID 扫描、PID 水位范围扫描与跳扫、dirty 重建、配置备份（含 `keep`）、日志导出、规则清空、旧配置迁移、跨日、日志轮转、亮屏单进程/息屏事件监听生命周期、热重载进程组清理、应用页进程过滤、PTY fd 继承安全、脉冲预算截断，以及完全模式进程列表与手动结束、空 cmdline 用户态的 comm 回退、无 exe 内核线程排除、进程管理页 `page` 数据的应用/用户态/内核线程分类、首次提示标记持久化、按名字冷却与手动绕过、自定义 H/M/S 边界。
 
 脚本测试使用隔离的临时目录、伪 `/proc`、伪 `getprop/pm/inotifyd`，通过 `SENTINEL_SH` 等环境变量覆盖测试参数；生产默认值为亮屏 10 秒（深度省电）/ 5 秒（均衡高效）/ 自定义（0.1–0.9 秒亚秒或 1 秒–23:59:59 整秒，默认 0.5 秒）、息屏 1800 秒、脉冲预算 5 秒；自动清理全量扫描周期默认 1800 秒，包缓存刷新周期默认 600 秒，冷却 30 秒起/600 秒上限/1800 秒重置。
 

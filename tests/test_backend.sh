@@ -130,7 +130,7 @@ spawn_sleeper() {
 echo "== 1. defaults and protected configuration =="
 	new_env
 	S=$(PCTL status)
-	has "version is 1.3.7" "$S" "version=1.3.7"
+	has "version is 1.3.8" "$S" "version=1.3.8"
 	has "default saver poll = 10s" "$S" "poll_interval=10"
 has "screen-off timer = 1800s" "$S" "off_interval=1800"
 has "screen-off pulse budget = 5s" "$S" "pulse_seconds=5"
@@ -138,6 +138,10 @@ has "default rules" "$S" "rules_active=5"
 	has "default master enabled" "$S" "enabled=1"
 	has "default clean preset" "$S" "clean_preset=rules"
 	has "default clean target" "$S" "clean_target=child"
+	has "guide starts unseen" "$S" "guide_seen=0"
+	PCTL guide-seen >/dev/null 2>&1
+	S=$(PCTL status)
+	if printf '%s\n' "$S" | grep -q '^guide_seen=1$'; then ok "guide-seen marker persists in status"; else bad "guide-seen marker did not persist"; fi
 	OUT=$(PCTL set mode fast 2>&1); RC=$?; rc_eq "invalid mode rejected" "$RC" 2 "$OUT"; has "invalid mode code" "$OUT" "error=invalid-mode"
 	OUT=$(PCTL set clean-main 0 2>&1); has "legacy global scope key rejected" "$OUT" "error=invalid-key"
 	if PCTL status | grep -q '^app_main='; then bad "global app_main field removed"; else ok "global app_main field removed"; fi
@@ -455,6 +459,18 @@ if printf '%s\n' "$FULL2" | awk -F '\t' '$4=="pc_test_kthread_comm"{ok=1} END{ex
 	ok "full process list still excludes kernel threads without cmdline"
 else
 	bad "full process list included kernel thread without cmdline"
+fi
+PAGE=$(PCTL processes page)
+if printf '%s\n' "$PAGE" | awk -F '\t' '$4=="com.full.target" && $6=="u" && NF==6{ok=1} END{exit !ok}' && \
+   printf '%s\n' "$PAGE" | awk -F '\t' '$4=="dolbycodec2" && $6=="u" && $5==1{ok=1} END{exit !ok}'; then
+	ok "page process list includes app and empty-cmdline userspace entries"
+else
+	bad "page process list missed app/userspace entries"
+fi
+if printf '%s\n' "$PAGE" | awk -F '\t' '$4=="pc_test_kthread_comm" && $6=="k" && $2==0 && $5==1{ok=1} END{exit !ok}'; then
+	ok "page process list includes kernel threads with kind k"
+else
+	bad "page process list did not classify kernel thread"
 fi
 FSTART=$(printf '%s\n' "$FULL" | awk -F '\t' '$4=="com.full.target"{print $6; exit}')
 FUID=$(printf '%s\n' "$FULL" | awk -F '\t' '$4=="com.full.target"{print $2; exit}')
